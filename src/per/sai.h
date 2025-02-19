@@ -3,6 +3,10 @@
 #define DSY_SAI_H
 
 #include "daisy_core.h"
+extern "C"
+{
+#include "util/hal_map.h"
+}
 
 namespace daisy
 {
@@ -50,6 +54,7 @@ class SaiHandle
         {
             SAI_1,
             SAI_2,
+            // SAI_3,//not implemented
         };
 
         /** Rate at which samples will be streaming to/from the device. */
@@ -60,14 +65,17 @@ class SaiHandle
             SAI_32KHZ,
             SAI_48KHZ,
             SAI_96KHZ,
+            // SAI_192KHZ,
         };
 
         /** Bit Depth that the hardware expects to be transferred to/from the device. */
         enum class BitDepth
         {
             SAI_16BIT,
+            SAI_16BIT_EXT,
             SAI_24BIT,
             SAI_32BIT,
+            SIZE,
         };
 
         /** Specifies whether a particular block is the master or the slave 
@@ -87,15 +95,85 @@ class SaiHandle
             RECEIVE,
         };
 
+        /** Amount of audio channels per SAI subblock (same for input and output),
+         * So CH_AMT_2 will give you 2 inputs and 2 outputs.
+        */
+        enum class ChannelAmount : uint32_t
+        {
+            CH_AMT_2 = 2,
+            CH_AMT_4 = 4,
+            CH_AMT_6 = 6,
+            // CH_AMT_7 = 7,// not working yet (there is a divide by 2U somewhere in the stm32h7xx_hal_sai.h (may not be possible))
+            // has something to do with SAI_FS_CHANNEL_IDENTIFICATION
+            CH_AMT_8 = 8, // max channels for 24/32 bit audio
+            // CH_AMT_10 = 10,// not working yet
+            // CH_AMT_12 = 12,// not working yet
+            // CH_AMT_14 = 14,// not working yet
+            CH_AMT_16 = 16, // only works with 16bit audio
+        };
+
+        /** Determines the start of the frame. */
+        enum class FrameSyncPolarity : uint32_t
+        {
+            ACTIVE_HIGH,
+            ACTIVE_LOW,
+        };
+
+        /** Determines how the data is received/transmitted.
+         * Essentially determines the delay in clock cycles between the first data bit and the frame sync signal.
+         */
+        enum class DataFormat : uint32_t
+        {
+            STANDARD_I2S,// data bit delayed by 1 clock pulse
+            LEFT_JUSTIFIED,// data packed to the left (no delay)
+            RIGHT_JUSTIFIED,// data packed to the right (delayed by (slotSize - bitDepth) clock pulses)
+        };
+
+        /** Determines:
+         * - protocol type: STEREO or TDM,
+         * - sync polarity: ACTIVE LOW or ACTIVE HIGH,
+         * - sync offset: I2S or MSB/LSB
+         */
+        enum class Protocol : uint32_t
+        {
+            STEREO_ACTIVE_LOW_I2S,
+            STEREO_ACTIVE_HIGH_MSB,// default for internal codec
+            STEREO_ACTIVE_HIGH_LSB,
+            TDM_ACTIVE_HIGH_MSB,
+            TDM_ACTIVE_HIGH_I2S,
+            TDM_ACTIVE_LOW_I2S,
+        };
+
         Peripheral periph;
         struct
         {
             dsy_gpio_pin mclk, fs, sck, sa, sb;
         } pin_config;
-        SampleRate sr;
-        BitDepth   bit_depth;
-        Sync       a_sync, b_sync;
-        Direction  a_dir, b_dir;
+        SampleRate          sr;
+        BitDepth            bit_depth;
+        ChannelAmount       channel_amount;
+        Protocol            a_protocol, b_protocol;
+        // FrameSyncPolarity   sync_polarity;
+        Sync                a_sync, b_sync;
+        Direction           a_dir, b_dir;
+        // DataFormat          a_format, b_format;
+
+        //constructor
+        Config() :
+        // defaults because of backwards compatibility with the internal codec
+            channel_amount(ChannelAmount::CH_AMT_2),
+            // sync_polarity(FrameSyncPolarity::ACTIVE_HIGH),
+            // a_format(DataFormat::LEFT_JUSTIFIED),
+            // b_format(DataFormat::LEFT_JUSTIFIED),
+            a_protocol(Protocol::STEREO_ACTIVE_HIGH_MSB),
+            b_protocol(Protocol::STEREO_ACTIVE_HIGH_MSB),
+        // other defaults, to make configuration less verbose
+            a_sync(Sync::SLAVE),
+            b_sync(Sync::MASTER),
+            a_dir(Direction::TRANSMIT),
+            b_dir(Direction::RECEIVE)
+        {
+        }
     };
 
     /** Return values for SAI functions */
@@ -118,6 +196,8 @@ class SaiHandle
     /** Returns the current configuration */
     const Config& GetConfig() const;
 
+    size_t GetBuffsize() const;
+
     /** Callback Function to be called when DMA transfer is complete and half complete. 
      ** This callback is prepared however the data is transmitted/received from the device.
      ** For example, using an AK4556 the data will be interleaved 24bit MSB Justified
@@ -128,11 +208,11 @@ class SaiHandle
 
     /** Starts Rx and Tx in Circular Buffer Mode 
      ** The callback will be called when half of the buffer is ready, 
-     ** and will handle size/2 samples per callback.
+     ** and will one block of samples per callback.
      */
     Result StartDma(int32_t*            buffer_rx,
                     int32_t*            buffer_tx,
-                    size_t              size,
+                    size_t              blocksize,
                     CallbackFunctionPtr callback);
 
     /** Stops the DMA stream for the SAI blocks in use. */

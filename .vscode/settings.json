@@ -62,7 +62,9 @@
         "ratio": "cpp",
         "regex": "cpp",
         "shared_mutex": "cpp",
-        "variant": "cpp"
+        "variant": "cpp",
+        "ranges": "cpp",
+        "xiosbase": "cpp"
     },
     "editor.tokenColorCustomizations": {
         "textMateRules": [

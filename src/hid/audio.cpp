@@ -10,17 +10,18 @@ namespace daisy
 // in the interest in encourage newcomers, and this also being an audio-centric platform
 // these buffers will always be present, and usable.
 //
-static const size_t kAudioMaxBufferSize = 1024;
-static const size_t kAudioMaxChannels   = 4;
+static const size_t kAudioMaxDoubleBufferSize     = 1024;
+static const size_t kAudioMaxBufferSize = kAudioMaxDoubleBufferSize / 2;
+static const size_t saiPeripheralAmount     = 2;
 
 // Static Global Buffers
 // 8kB in SRAM1, non-cached memory
 // 1k samples in, 1k samples out, 4 bytes per sample.
-// One buffer per 2 channels (Interleaved on hardware)
+// One buffer per sai peripheral (Interleaved on hardware)
 static int32_t DMA_BUFFER_MEM_SECTION
-    dsy_audio_rx_buffer[kAudioMaxChannels / 2][kAudioMaxBufferSize];
+    dsy_audio_rx_buffer[saiPeripheralAmount][kAudioMaxDoubleBufferSize];
 static int32_t DMA_BUFFER_MEM_SECTION
-    dsy_audio_tx_buffer[kAudioMaxChannels / 2][kAudioMaxBufferSize];
+    dsy_audio_tx_buffer[saiPeripheralAmount][kAudioMaxDoubleBufferSize];
 
 // ================================================================
 // Private Implementation Definition
@@ -42,18 +43,17 @@ class AudioHandle::Impl
 
     inline size_t GetChannels() const
     {
-        if(sai1_.IsInitialized() && sai2_.IsInitialized())
-            return 4;
-        else if(sai1_.IsInitialized() || sai2_.IsInitialized())
-            return 2;
-        else
-            return 0;
+        return
+            (sai1_.IsInitialized() ? (size_t)sai1_.GetConfig().channel_amount : 0)
+          + (sai2_.IsInitialized() ? (size_t)sai2_.GetConfig().channel_amount : 0);
     }
 
     AudioHandle::Result SetBlockSize(size_t size)
     {
-        size_t maxSize    = kAudioMaxBufferSize / 4;
-        config_.blocksize = size <= maxSize ? size : maxSize;
+        size_t maxSize_sai_1    = kAudioMaxBufferSize / (size_t)sai1_.GetConfig().channel_amount;
+        size_t maxSize_sai_2    = kAudioMaxBufferSize / (size_t)sai2_.GetConfig().channel_amount;
+        size_t maxSize          = maxSize_sai_1 < maxSize_sai_2 ? maxSize_sai_1 : maxSize_sai_2; // get lowest
+        config_.blocksize       = size <= maxSize ? size : maxSize;
         return size <= maxSize ? AudioHandle::Result::OK
                                : AudioHandle::Result::ERR;
     }
@@ -83,17 +83,24 @@ class AudioHandle::Impl
     AudioHandle::Result SetSampleRate(SaiHandle::Config::SampleRate sampelrate);
 
     // Internal Callback
-    static void InternalCallback(int32_t* in, int32_t* out, size_t size);
+    static void InternalCallback(int32_t* in, int32_t* out, size_t framebuffer_size);
+    static void InternalCallbackDeinterleaving(int32_t* in, int32_t* out, size_t framebuffer_size);
 
     void *callback_, *interleaved_callback_;
 
     // Data
     AudioHandle::Config config_;
     SaiHandle           sai1_, sai2_;
-    int32_t*            buff_rx_[2];
-    int32_t*            buff_tx_[2];
+    int32_t*            buff_rx_[saiPeripheralAmount];
+    int32_t*            buff_tx_[saiPeripheralAmount];
     float               postgain_recip_;
     float               output_adjust_;
+    float               output_float2int_[saiPeripheralAmount];
+    int32_t             input_leftshift_[saiPeripheralAmount];
+
+  private:
+    float GetScalingFloat2Int(SaiHandle::Config::BitDepth bd);
+    int32_t GetLeftshiftInput(SaiHandle::Config::BitDepth bd);
 };
 
 // ================================================================
@@ -111,6 +118,9 @@ AudioHandle::Result AudioHandle::Impl::Init(const AudioHandle::Config config,
 {
     config_ = config;
 
+    /** Precompute input left shift */
+    input_leftshift_[0] = GetLeftshiftInput(sai.GetConfig().bit_depth);
+
     /** Precompute input level adjustment */
     if(config_.postgain > 0.f)
         postgain_recip_ = 1.f / config_.postgain;
@@ -119,6 +129,9 @@ AudioHandle::Result AudioHandle::Impl::Init(const AudioHandle::Config config,
 
     /** Precompute output level adjustment */
     output_adjust_ = config_.postgain * config_.output_compensation;
+
+    /** Precompute output float to int scaling */
+    output_float2int_[0] = GetScalingFloat2Int(sai.GetConfig().bit_depth);
 
     if(sai.IsInitialized())
     {
@@ -139,6 +152,8 @@ AudioHandle::Result AudioHandle::Impl::Init(const AudioHandle::Config config,
                                             SaiHandle                 sai2)
 {
     this->Init(config, sai1);
+    input_leftshift_[1] = GetLeftshiftInput(sai2.GetConfig().bit_depth);
+    output_float2int_[1] = GetScalingFloat2Int(sai2.GetConfig().bit_depth);
     sai2_       = sai2;
     buff_rx_[1] = dsy_audio_rx_buffer[1];
     buff_tx_[1] = dsy_audio_tx_buffer[1];
@@ -174,12 +189,15 @@ AudioHandle::Impl::Start(AudioHandle::AudioCallback callback)
     {
         // Start stream with no callback. Data will be filled externally.
         sai2_.StartDma(
-            buff_rx_[1], buff_tx_[1], config_.blocksize * 2 * 2, nullptr);
+            buff_rx_[1],
+            buff_tx_[1],
+            config_.blocksize,
+            nullptr);
     }
     sai1_.StartDma(buff_rx_[0],
                    buff_tx_[0],
-                   config_.blocksize * 2 * 2,
-                   audio_handle.InternalCallback);
+                   config_.blocksize,
+                   audio_handle.InternalCallbackDeinterleaving);
     callback_             = (void*)callback;
     interleaved_callback_ = nullptr;
     return Result::OK;
@@ -191,7 +209,7 @@ AudioHandle::Impl::Start(AudioHandle::InterleavingAudioCallback callback)
     // Get instance of object
     sai1_.StartDma(buff_rx_[0],
                    buff_tx_[0],
-                   config_.blocksize * 2 * 2,
+                   config_.blocksize,
                    audio_handle.InternalCallback);
     interleaved_callback_ = (void*)callback;
     callback_             = nullptr;
@@ -266,217 +284,133 @@ AudioHandle::Impl::SetSampleRate(SaiHandle::Config::SampleRate samplerate)
     return Result::OK;
 }
 
-// This turned into a very large function due to the bit-depth conversions..
-// I didn't want to do a conditional conversion in a single loop because it seemed
-// far less efficient, so this is where I landed.
-//
-// Using function pointers for the x2f and f2x functions would have been ideal, but
-// wasn't possible due to the different parameter/return types for each function.
-void AudioHandle::Impl::InternalCallback(int32_t* in, int32_t* out, size_t size)
+// Separate functions for interleaved/deinterleaving callback.
+// interleaved callback only works for SAI_1 (internal codec).
+void AudioHandle::Impl::InternalCallback(int32_t* in, int32_t* out, size_t framebuffer_size)
 {
     // Convert from sai format to float, and call user callback
-    size_t                      chns;
-    SaiHandle::Config::BitDepth bd;
-    bd   = audio_handle.sai1_.GetConfig().bit_depth;
-    chns = audio_handle.GetChannels();
+    size_t chns = audio_handle.GetChannels();
+    
     if(chns == 0)
         return;
-    // Handle Interleaved / Non Interleaved separate
-    if(audio_handle.interleaved_callback_)
+    
+    if(! audio_handle.interleaved_callback_)
+        return;
+
+    InterleavingAudioCallback cb
+        = (InterleavingAudioCallback)audio_handle.interleaved_callback_;
+    float fin[framebuffer_size];
+    float fout[framebuffer_size];
+    
+    // Convert from int to float
+    for(size_t i = 0; i < framebuffer_size; ++i )
+        fin[i] = (float)(in[i] << audio_handle.input_leftshift_[0]) * S322F_SCALE * audio_handle.postgain_recip_;
+
+    // To daisy seed audio callback
+    cb(fin, fout, framebuffer_size);
+    
+    // Convert from float to int
+    for(size_t i = 0; i < framebuffer_size; ++i ) {
+        //output adjust
+        float fout_limited = fout[i] * audio_handle.output_adjust_;
+        //range limiting
+        fout_limited = fout_limited <= FBIPMIN ? FBIPMIN : fout_limited;
+        fout_limited = fout_limited >= FBIPMAX ? FBIPMAX : fout_limited;
+        //conversion
+        out[i] = (int32_t)(fout_limited * audio_handle.output_float2int_[0]);
+    }
+}
+
+void AudioHandle::Impl::InternalCallbackDeinterleaving(int32_t* in, int32_t* out, size_t framebuffer_size)
+{
+    // Convert from sai format to float, and call user callback
+    const size_t chns = audio_handle.GetChannels();
+    
+    if(chns == 0)
+        return;
+        
+    if(! audio_handle.callback_)
+        return;
+
+    AudioCallback cb = (AudioCallback)audio_handle.callback_;
+    
+    size_t buffer_offset_2      = audio_handle.sai2_.GetOffset();
+    // function parameters, but for sai 2.
+    int32_t* sai_2_in           = audio_handle.buff_rx_[1] + buffer_offset_2;
+    int32_t* sai_2_out           = audio_handle.buff_tx_[1] + buffer_offset_2;
+    size_t frame_size_2         = audio_handle.sai2_.GetBuffsize() / 2;
+
+    // Prepare IO buffers for Daisy callback.
+    size_t blocksize = audio_handle.config_.blocksize;
+    size_t total_framebuffer_size     = blocksize * chns;
+    float  finbuff[total_framebuffer_size], foutbuff[total_framebuffer_size];
+    float* fin[chns];
+    float* fout[chns];
+    fin[0]  = finbuff;
+    fout[0] = foutbuff;
+    for (size_t i = 1; i<chns; ++i) {
+        fin[i]  = fin[i - 1] + blocksize;
+        fout[i] = fout[i - 1] + blocksize;
+    }
+    
+    // Deinterleave and scale from input
+    const size_t chns_1 = (size_t)audio_handle.sai1_.GetConfig().channel_amount;
+    const size_t chns_2 = (size_t)audio_handle.sai2_.GetConfig().channel_amount;
+    const float input_total_scale_recip = S322F_SCALE * audio_handle.postgain_recip_;
+
+    // sai 1 input
+    if (audio_handle.sai1_.IsInitialized())
     {
-        InterleavingAudioCallback cb
-            = (InterleavingAudioCallback)audio_handle.interleaved_callback_;
-        float fin[size];
-        float fout[size];
-        // There _must_ be a more elegant way to do this....
-        // Convert from int to float
-        switch(bd)
-        {
-            case SaiHandle::Config::BitDepth::SAI_16BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    fin[i] = s162f(in[i]) * audio_handle.postgain_recip_;
-                    fin[i + 1]
-                        = s162f(in[i + 1]) * audio_handle.postgain_recip_;
-                }
-                break;
-            case SaiHandle::Config::BitDepth::SAI_24BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    fin[i] = s242f(in[i]) * audio_handle.postgain_recip_;
-                    fin[i + 1]
-                        = s242f(in[i + 1]) * audio_handle.postgain_recip_;
-                }
-                break;
-            case SaiHandle::Config::BitDepth::SAI_32BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    fin[i] = s322f(in[i]) * audio_handle.postgain_recip_;
-                    fin[i + 1]
-                        = s322f(in[i + 1]) * audio_handle.postgain_recip_;
-                }
-                break;
-            default: break;
-        }
-        cb(fin, fout, size);
-        switch(bd)
-        {
-            case SaiHandle::Config::BitDepth::SAI_16BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    out[i] = f2s16(fout[i] * audio_handle.output_adjust_);
-                    out[i + 1]
-                        = f2s16(fout[i + 1] * audio_handle.output_adjust_);
-                }
-                break;
-            case SaiHandle::Config::BitDepth::SAI_24BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    out[i] = f2s24(fout[i] * audio_handle.output_adjust_);
-                    out[i + 1]
-                        = f2s24(fout[i + 1] * audio_handle.output_adjust_);
-                }
-                break;
-            case SaiHandle::Config::BitDepth::SAI_32BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    out[i] = f2s32(fout[i] * audio_handle.output_adjust_);
-                    out[i + 1]
-                        = f2s32(fout[i + 1] * audio_handle.output_adjust_);
-                }
-                break;
-            default: break;
+        for(size_t i = 0; i < framebuffer_size; ++i ) {
+            //left shift compensated with bit size to put all the data at MSB
+            //input adjusting and conversion from int to float.
+            fin[i % chns_1][i / chns_1] =
+                (float)(in[i] << audio_handle.input_leftshift_[0]) * input_total_scale_recip;
         }
     }
-    else if(audio_handle.callback_)
+    
+    // sai 2 input
+    if (audio_handle.sai2_.IsInitialized())
     {
-        AudioCallback cb = (AudioCallback)audio_handle.callback_;
-        // offset needed for 2nd audio codec.
-        size_t offset    = audio_handle.sai2_.GetOffset();
-        size_t buff_size = chns > 2 ? size * 2 : size;
-        float  finbuff[buff_size], foutbuff[buff_size];
-        float* fin[chns];
-        float* fout[chns];
-        fin[0]  = finbuff;
-        fin[1]  = finbuff + (buff_size / chns);
-        fout[0] = foutbuff;
-        fout[1] = foutbuff + (buff_size / chns);
-        if(chns > 2)
-        {
-            fin[2]  = fin[1] + (buff_size / chns);
-            fin[3]  = fin[2] + (buff_size / chns);
-            fout[2] = fout[1] + (buff_size / chns);
-            fout[3] = fout[2] + (buff_size / chns);
+        for(size_t i = 0; i < frame_size_2; ++i ) {
+            //left shift compensated with bit size to put all the data at MSB
+            //input adjusting and conversion from int to float.
+            fin[chns_1 + (i % chns_2)][i / chns_2] =
+                (float)(sai_2_in[i] << audio_handle.input_leftshift_[1]) * input_total_scale_recip;
         }
-        // Deinterleave and scale
-        switch(bd)
+    }
+
+    // To daisy seed audio callback
+    cb(fin, fout, blocksize);
+
+    // Reinterleave and scale for output
+    // sai 1
+    if (audio_handle.sai1_.IsInitialized())
+    {
+        for(size_t i = 0; i < framebuffer_size; ++i )
         {
-            case SaiHandle::Config::BitDepth::SAI_16BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    fin[0][i / 2] = s162f(in[i]) * audio_handle.postgain_recip_;
-                    fin[1][i / 2]
-                        = s162f(in[i + 1]) * audio_handle.postgain_recip_;
-                    if(chns > 2)
-                    {
-                        fin[2][i / 2]
-                            = s162f(audio_handle.buff_rx_[1][offset + i])
-                              * audio_handle.postgain_recip_;
-                        fin[3][i / 2]
-                            = s162f(audio_handle.buff_rx_[1][offset + i + 1])
-                              * audio_handle.postgain_recip_;
-                    }
-                }
-                break;
-            case SaiHandle::Config::BitDepth::SAI_24BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    fin[0][i / 2] = s242f(in[i]) * audio_handle.postgain_recip_;
-                    fin[1][i / 2]
-                        = s242f(in[i + 1]) * audio_handle.postgain_recip_;
-                    if(chns > 2)
-                    {
-                        fin[2][i / 2]
-                            = s242f(audio_handle.buff_rx_[1][offset + i])
-                              * audio_handle.postgain_recip_;
-                        fin[3][i / 2]
-                            = s242f(audio_handle.buff_rx_[1][offset + i + 1])
-                              * audio_handle.postgain_recip_;
-                    }
-                }
-                break;
-            case SaiHandle::Config::BitDepth::SAI_32BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    fin[0][i / 2] = s322f(in[i]) * audio_handle.postgain_recip_;
-                    fin[1][i / 2]
-                        = s322f(in[i + 1]) * audio_handle.postgain_recip_;
-                    if(chns > 2)
-                    {
-                        fin[2][i / 2]
-                            = s322f(audio_handle.buff_rx_[1][offset + i])
-                              * audio_handle.postgain_recip_;
-                        fin[3][i / 2]
-                            = s322f(audio_handle.buff_rx_[1][offset + i + 1])
-                              * audio_handle.postgain_recip_;
-                    }
-                }
-                break;
-            default: break;
+            // output adjust
+            float fout_limited = fout[i % chns_1][i / chns_1] * audio_handle.output_adjust_;
+            // range limiting
+            fout_limited = fout_limited <= FBIPMIN ? FBIPMIN : fout_limited;
+            fout_limited = fout_limited >= FBIPMAX ? FBIPMAX : fout_limited;
+            // conversion float to int
+            out[i] = (int32_t)(fout_limited * audio_handle.output_float2int_[0]);
         }
-        cb(fin, fout, size / 2);
-        // Reinterleave and scale
-        switch(bd)
+    }
+
+    // sai 2
+    if (audio_handle.sai2_.IsInitialized())
+    {
+        for(size_t i = 0; i < frame_size_2; ++i )
         {
-            case SaiHandle::Config::BitDepth::SAI_16BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    out[i]
-                        = f2s16(fout[0][i / 2] * audio_handle.output_adjust_);
-                    out[i + 1]
-                        = f2s16(fout[1][i / 2] * audio_handle.output_adjust_);
-                    if(chns > 2)
-                    {
-                        audio_handle.buff_tx_[1][offset + i] = f2s16(
-                            fout[2][i / 2] * audio_handle.output_adjust_);
-                        audio_handle.buff_tx_[1][offset + i + 1] = f2s16(
-                            fout[3][i / 2] * audio_handle.output_adjust_);
-                    }
-                }
-                break;
-            case SaiHandle::Config::BitDepth::SAI_24BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    out[i]
-                        = f2s24(fout[0][i / 2] * audio_handle.output_adjust_);
-                    out[i + 1]
-                        = f2s24(fout[1][i / 2] * audio_handle.output_adjust_);
-                    if(chns > 2)
-                    {
-                        audio_handle.buff_tx_[1][offset + i] = f2s24(
-                            fout[2][i / 2] * audio_handle.output_adjust_);
-                        audio_handle.buff_tx_[1][offset + i + 1] = f2s24(
-                            fout[3][i / 2] * audio_handle.output_adjust_);
-                    }
-                }
-                break;
-            case SaiHandle::Config::BitDepth::SAI_32BIT:
-                for(size_t i = 0; i < size; i += 2)
-                {
-                    out[i]
-                        = f2s32(fout[0][i / 2] * audio_handle.output_adjust_);
-                    out[i + 1]
-                        = f2s32(fout[1][i / 2] * audio_handle.output_adjust_);
-                    if(chns > 2)
-                    {
-                        audio_handle.buff_tx_[1][offset + i] = f2s32(
-                            fout[2][i / 2] * audio_handle.output_adjust_);
-                        audio_handle.buff_tx_[1][offset + i + 1] = f2s32(
-                            fout[3][i / 2] * audio_handle.output_adjust_);
-                    }
-                }
-                break;
-            default: break;
+            // output adjust
+            float fout_limited = fout[chns_1 + (i % chns_2)][i / chns_2] * audio_handle.output_adjust_;
+            // range limiting
+            fout_limited = fout_limited <= FBIPMIN ? FBIPMIN : fout_limited;
+            fout_limited = fout_limited >= FBIPMAX ? FBIPMAX : fout_limited;
+            // conversion float to int
+            sai_2_out[i] = (int32_t)(fout_limited * audio_handle.output_float2int_[1]);
         }
     }
 }
@@ -565,6 +499,50 @@ AudioHandle::Result AudioHandle::SetPostGain(float val)
 AudioHandle::Result AudioHandle::SetOutputCompensation(float val)
 {
     return pimpl_->SetOutputCompensation(val);
+}
+
+float AudioHandle::Impl::GetScalingFloat2Int(SaiHandle::Config::BitDepth bd)
+{
+    float scaling;
+
+    switch (bd)
+    {
+    case SaiHandle::Config::BitDepth::SAI_16BIT:
+    case SaiHandle::Config::BitDepth::SAI_16BIT_EXT:
+        scaling = F2S16_SCALE;
+    break;
+    case SaiHandle::Config::BitDepth::SAI_24BIT:
+        scaling = F2S24_SCALE - 1.f;
+    break;
+    case SaiHandle::Config::BitDepth::SAI_32BIT:
+    default:
+        scaling = F2S32_SCALE;
+    break;
+    }
+
+    return scaling;
+}
+
+int32_t AudioHandle::Impl::GetLeftshiftInput(SaiHandle::Config::BitDepth bd)
+{
+    int32_t left_shift;
+
+    switch (bd)
+    {
+    case SaiHandle::Config::BitDepth::SAI_16BIT:
+    case SaiHandle::Config::BitDepth::SAI_16BIT_EXT:
+        left_shift = 16;
+    break;
+    case SaiHandle::Config::BitDepth::SAI_24BIT:
+        left_shift = 8;
+    break;
+    case SaiHandle::Config::BitDepth::SAI_32BIT:
+    default:
+        left_shift = 0;
+    break;
+    }
+
+    return left_shift;
 }
 
 } // namespace daisy

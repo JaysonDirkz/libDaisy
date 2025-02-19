@@ -37,6 +37,14 @@ class DaisySeed
     */
     void Init(bool boost = false);
 
+    /**  Adds support for SAI2 */
+    void InitExternal(SaiHandle::Config sai_2_config) {
+        // Init SAI_2 audio.
+        sai_2_handle_.Init(sai_2_config);
+        // Reinit Audio with both codecs
+        audio_handle.Init(audio_handle.GetConfig(), sai_1_handle_, sai_2_handle_);
+    }
+
     /** 
     Deinitializes all peripherals automatically handled by `Init`.
     */
@@ -186,6 +194,7 @@ class DaisySeed
     float callback_rate_;
 
     SaiHandle sai_1_handle_;
+    SaiHandle sai_2_handle_;
 };
 
 /** seed namespace contains pinout constants for addressing 

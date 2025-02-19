@@ -22,7 +22,7 @@ class SaiHandle::Impl
 
     SaiHandle::Result StartDmaTransfer(int32_t*                       buffer_rx,
                                        int32_t*                       buffer_tx,
-                                       size_t                         size,
+                                       size_t                         blocksize,
                                        SaiHandle::CallbackFunctionPtr callback);
     SaiHandle::Result StopDmaTransfer();
 
@@ -37,7 +37,7 @@ class SaiHandle::Impl
 
     // Data kept for Callback usage
     int32_t *                      buff_rx_, *buff_tx_;
-    size_t                         buff_size_;
+    size_t                         double_buff_size_;
     SaiHandle::CallbackFunctionPtr callback_;
 
     /** Offset stored for weird inter-SAI stuff.*/
@@ -53,6 +53,21 @@ class SaiHandle::Impl
     /** DMA Initialization */
     void InitDma(PeripheralBlock block);
     void DeInitDma(PeripheralBlock block);
+
+  private:
+    // HAL_StatusTypeDef InitSaiHAL(
+    //     SAI_HandleTypeDef               *hsai,
+    //     SaiHandle::Config::DataFormat   dataformat,
+    //     uint32_t                        datasize,
+    //     uint32_t                        nbslot
+    // );
+    HAL_StatusTypeDef InitProtocol(
+        SAI_HandleTypeDef           *hsai,
+        SaiHandle::Config::Protocol protocol,
+        uint32_t                    datasize,
+        uint32_t                    nbslot
+    );
+    HAL_StatusTypeDef InitTDM(SAI_HandleTypeDef *hsai, uint32_t datasize, uint32_t nbslot);
 };
 
 // ================================================================
@@ -85,7 +100,7 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
     // Default Buffer states
     buff_rx_   = nullptr;
     buff_tx_   = nullptr;
-    buff_size_ = 0;
+    double_buff_size_ = 0;
     config_    = config;
 
     constexpr SAI_Block_TypeDef* a_instances[2] = {SAI1_Block_A, SAI2_Block_A};
@@ -117,6 +132,10 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
             sai_a_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_96K;
             sai_b_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_96K;
             break;
+        // case Config::SampleRate::SAI_192KHZ:
+        //     sai_a_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_192K;
+        //     sai_b_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_192K;
+        //     break;
         default: break;
     }
     // Audio Mode A
@@ -149,26 +168,30 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
                                                           : SAI_MODESLAVE_RX;
         sai_b_handle_.Init.Synchro = SAI_SYNCHRONOUS;
     }
-    // Bitdepth / protocol (currently based on bitdepth..)
-    // TODO probably split these up for better flexibility..
-    // These are also currently fixed to be the same per block.
+
+    // FrameSync
+    // switch(config.sync_polarity) {
+    // case Config::FrameSyncPolarity::ACTIVE_HIGH:
+    //     sai_a_handle_.FrameInit.FSPolarity     = SAI_FS_ACTIVE_HIGH;
+    //     sai_b_handle_.FrameInit.FSPolarity     = SAI_FS_ACTIVE_HIGH;
+    // break;
+    // case Config::FrameSyncPolarity::ACTIVE_LOW:
+    //     sai_a_handle_.FrameInit.FSPolarity     = SAI_FS_ACTIVE_LOW;
+    //     sai_b_handle_.FrameInit.FSPolarity     = SAI_FS_ACTIVE_LOW;
+    // break;
+    // default: break;
+    // }
+
+    // Bitdepth
+    // This is currently fixed to be the same per block.
     uint8_t  bd;
-    uint32_t protocol;
+    uint32_t nbslot = (uint32_t)config.channel_amount;
     switch(config.bit_depth)
     {
-        case Config::BitDepth::SAI_16BIT:
-            bd       = SAI_PROTOCOL_DATASIZE_16BIT;
-            protocol = SAI_I2S_STANDARD;
-            break;
-        case Config::BitDepth::SAI_24BIT:
-            bd       = SAI_PROTOCOL_DATASIZE_24BIT;
-            protocol = SAI_I2S_MSBJUSTIFIED;
-            break;
-        case Config::BitDepth::SAI_32BIT:
-            // Untested Configuration
-            bd       = SAI_PROTOCOL_DATASIZE_32BIT;
-            protocol = SAI_I2S_STANDARD;
-            break;
+        case Config::BitDepth::SAI_16BIT: bd = SAI_PROTOCOL_DATASIZE_16BIT; break;
+        case Config::BitDepth::SAI_16BIT_EXT: bd = SAI_PROTOCOL_DATASIZE_16BITEXTENDED; break;
+        case Config::BitDepth::SAI_24BIT: bd = SAI_PROTOCOL_DATASIZE_24BIT; break;
+        case Config::BitDepth::SAI_32BIT: bd = SAI_PROTOCOL_DATASIZE_32BIT; break;
         default: break;
     }
 
@@ -181,6 +204,7 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
     sai_a_handle_.Init.MonoStereoMode = SAI_STEREOMODE;
     sai_a_handle_.Init.CompandingMode = SAI_NOCOMPANDING;
     sai_a_handle_.Init.TriState       = SAI_OUTPUT_NOTRELEASED;
+    sai_a_handle_.Init.MckOverSampling= SAI_MCK_OVERSAMPLING_ENABLE;
     // B
     sai_b_handle_.Init.OutputDrive    = SAI_OUTPUTDRIVE_DISABLE;
     sai_b_handle_.Init.NoDivider      = SAI_MASTERDIVIDER_ENABLE;
@@ -189,13 +213,17 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
     sai_b_handle_.Init.MonoStereoMode = SAI_STEREOMODE;
     sai_b_handle_.Init.CompandingMode = SAI_NOCOMPANDING;
     sai_b_handle_.Init.TriState       = SAI_OUTPUT_NOTRELEASED;
-    if(HAL_SAI_InitProtocol(&sai_a_handle_, protocol, bd, 2) != HAL_OK)
+    sai_b_handle_.Init.MckOverSampling= SAI_MCK_OVERSAMPLING_ENABLE;
+
+    if(InitProtocol(&sai_a_handle_, config.a_protocol, bd, nbslot) != HAL_OK)
+    // if(InitSaiHAL(&sai_a_handle_, config.a_format, bd, nbslot) != HAL_OK)
     {
         Error_Handler();
         return Result::ERR;
     }
 
-    if(HAL_SAI_InitProtocol(&sai_b_handle_, protocol, bd, 2) != HAL_OK)
+    if(InitProtocol(&sai_b_handle_, config.b_protocol, bd, nbslot) != HAL_OK)
+    // if(InitSaiHAL(&sai_b_handle_, config.b_format, bd, nbslot) != HAL_OK)
     {
         Error_Handler();
         return Result::ERR;
@@ -227,8 +255,6 @@ void SaiHandle::Impl::InitDma(PeripheralBlock block)
     DMA_HandleTypeDef* hdma;
     uint32_t           req, dir;
 
-    const int sai_idx = int(config_.periph);
-
     if(block == PeripheralBlock::BLOCK_A)
     {
         hsai = &sai_a_handle_;
@@ -236,10 +262,14 @@ void SaiHandle::Impl::InitDma(PeripheralBlock block)
         dir  = config_.a_dir == Config::Direction::RECEIVE
                   ? DMA_PERIPH_TO_MEMORY
                   : DMA_MEMORY_TO_PERIPH;
-        req = sai_idx == int(Config::Peripheral::SAI_1) ? DMA_REQUEST_SAI1_A
-                                                        : DMA_REQUEST_SAI2_A;
+        switch (config_.periph) {
+        case Config::Peripheral::SAI_1:     req = DMA_REQUEST_SAI1_A; break;
+        case Config::Peripheral::SAI_2:     req = DMA_REQUEST_SAI2_A; break;
+        // case Config::Peripheral::SAI_3:     req = DMA_REQUEST_SAI3_A; break;
+        default: break;
+        }
 
-        if(sai_idx == int(Config::Peripheral::SAI_1))
+        if(config_.periph == Config::Peripheral::SAI_1)
             hdma->Instance = DMA1_Stream0;
         else
             hdma->Instance = DMA1_Stream3;
@@ -251,10 +281,10 @@ void SaiHandle::Impl::InitDma(PeripheralBlock block)
         dir  = config_.b_dir == Config::Direction::RECEIVE
                   ? DMA_PERIPH_TO_MEMORY
                   : DMA_MEMORY_TO_PERIPH;
-        req = sai_idx == int(Config::Peripheral::SAI_1) ? DMA_REQUEST_SAI1_B
+        req = config_.periph == Config::Peripheral::SAI_1 ? DMA_REQUEST_SAI1_B
                                                         : DMA_REQUEST_SAI2_B;
 
-        if(sai_idx == int(Config::Peripheral::SAI_1))
+        if(config_.periph == Config::Peripheral::SAI_1)
             hdma->Instance = DMA1_Stream1;
         else
             hdma->Instance = DMA1_Stream4;
@@ -298,38 +328,38 @@ void SaiHandle::Impl::InternalCallback(size_t offset)
     in  = buff_rx_ + offset;
     out = buff_tx_ + offset;
     if(callback_)
-        callback_(in, out, buff_size_ / 2);
+        callback_(in, out, double_buff_size_ / 2);
 }
 
 SaiHandle::Result
 SaiHandle::Impl::StartDmaTransfer(int32_t*                       buffer_rx,
                                   int32_t*                       buffer_tx,
-                                  size_t                         size,
+                                  size_t                         blocksize,
                                   SaiHandle::CallbackFunctionPtr callback)
 {
     buff_rx_   = buffer_rx;
     buff_tx_   = buffer_tx;
-    buff_size_ = size;
+    double_buff_size_ = blocksize * (size_t)config_.channel_amount * 2;
     callback_  = callback;
 
     // This assumes there will be one master and one slave
     if(config_.a_sync == Config::Sync::SLAVE)
     {
         config_.a_dir == Config::Direction::RECEIVE
-            ? HAL_SAI_Receive_DMA(&sai_a_handle_, (uint8_t*)buffer_rx, size)
-            : HAL_SAI_Transmit_DMA(&sai_a_handle_, (uint8_t*)buffer_tx, size);
+            ? HAL_SAI_Receive_DMA(&sai_a_handle_, (uint8_t*)buffer_rx, double_buff_size_)
+            : HAL_SAI_Transmit_DMA(&sai_a_handle_, (uint8_t*)buffer_tx, double_buff_size_);
         config_.b_dir == Config::Direction::RECEIVE
-            ? HAL_SAI_Receive_DMA(&sai_b_handle_, (uint8_t*)buffer_rx, size)
-            : HAL_SAI_Transmit_DMA(&sai_b_handle_, (uint8_t*)buffer_tx, size);
+            ? HAL_SAI_Receive_DMA(&sai_b_handle_, (uint8_t*)buffer_rx, double_buff_size_)
+            : HAL_SAI_Transmit_DMA(&sai_b_handle_, (uint8_t*)buffer_tx, double_buff_size_);
     }
     else
     {
         config_.b_dir == Config::Direction::RECEIVE
-            ? HAL_SAI_Receive_DMA(&sai_b_handle_, (uint8_t*)buffer_rx, size)
-            : HAL_SAI_Transmit_DMA(&sai_b_handle_, (uint8_t*)buffer_tx, size);
+            ? HAL_SAI_Receive_DMA(&sai_b_handle_, (uint8_t*)buffer_rx, double_buff_size_)
+            : HAL_SAI_Transmit_DMA(&sai_b_handle_, (uint8_t*)buffer_tx, double_buff_size_);
         config_.a_dir == Config::Direction::RECEIVE
-            ? HAL_SAI_Receive_DMA(&sai_a_handle_, (uint8_t*)buffer_rx, size)
-            : HAL_SAI_Transmit_DMA(&sai_a_handle_, (uint8_t*)buffer_tx, size);
+            ? HAL_SAI_Receive_DMA(&sai_a_handle_, (uint8_t*)buffer_rx, double_buff_size_)
+            : HAL_SAI_Transmit_DMA(&sai_a_handle_, (uint8_t*)buffer_tx, double_buff_size_);
     }
 
     return Result::OK;
@@ -350,13 +380,14 @@ float SaiHandle::Impl::GetSampleRate()
         case Config::SampleRate::SAI_32KHZ: return 32000.f;
         case Config::SampleRate::SAI_48KHZ: return 48000.f;
         case Config::SampleRate::SAI_96KHZ: return 96000.f;
+        case Config::SampleRate::SAI_192KHZ: return 192000.f;
         default: return 48000.f;
     }
 }
 size_t SaiHandle::Impl::GetBlockSize()
 {
     // Buffer handled in halves, 2 samples per frame (1 per channel)
-    return buff_size_ / 2 / 2;
+    return double_buff_size_ / (size_t)config_.channel_amount / 2;
 }
 float SaiHandle::Impl::GetBlockRate()
 {
@@ -432,6 +463,161 @@ void SaiHandle::Impl::DeInitPins()
     port = dsy_hal_map_get_port(&config_.pin_config.sb);
     pin  = dsy_hal_map_get_pin(&config_.pin_config.sb);
     HAL_GPIO_DeInit(port, pin);
+}
+
+// ================================================================
+// Custom implementations of HAL_SAI_InitProtocol and HAL_SAI_InitPcm function from stm32h7xx_hal_sai.c
+// Needed to custom define frame sync polarity and offset for TDM protocol.
+// ================================================================
+
+// HAL_StatusTypeDef SaiHandle::Impl::InitSaiHAL(SAI_HandleTypeDef *hsai, SaiHandle::Config::DataFormat dataformat, uint32_t datasize, uint32_t nbslot)
+// {
+//     HAL_StatusTypeDef status;
+
+//     /* Check the parameters */
+//     assert_param(IS_SAI_PROTOCOL_DATASIZE(datasize));
+
+//     if (nbslot <= 2) {
+//         switch (dataformat) {
+//         case SaiHandle::Config::DataFormat::STANDARD_I2S :
+//             status = HAL_SAI_InitProtocol(hsai, SAI_I2S_STANDARD, datasize, nbslot);
+//         break;
+//         case SaiHandle::Config::DataFormat::LEFT_JUSTIFIED :
+//             status = HAL_SAI_InitProtocol(hsai, SAI_I2S_MSBJUSTIFIED, datasize, nbslot);
+//         break;
+//         case SaiHandle::Config::DataFormat::RIGHT_JUSTIFIED :
+//             status = HAL_SAI_InitProtocol(hsai, SAI_I2S_LSBJUSTIFIED, datasize, nbslot);
+//         break;
+//         default :
+//             status = HAL_ERROR;
+//         }
+//     } else { // higher than 2
+//         status = InitTDM(hsai, datasize, nbslot);
+//     }
+
+//     // Define offset.
+//     switch (dataformat) {
+//     case SaiHandle::Config::DataFormat::STANDARD_I2S :
+//         hsai->FrameInit.FSOffset       = SAI_FS_BEFOREFIRSTBIT;
+//     break;
+//     case SaiHandle::Config::DataFormat::LEFT_JUSTIFIED :
+//     case SaiHandle::Config::DataFormat::RIGHT_JUSTIFIED :
+//         hsai->FrameInit.FSOffset       = SAI_FS_FIRSTBIT;
+//     break;
+//     default :
+//         status = HAL_ERROR;
+//     break;
+//     }
+
+//     if (status == HAL_OK)
+//     {
+//         status = HAL_SAI_Init(hsai);
+//     }
+
+//     return status;
+// }
+
+HAL_StatusTypeDef SaiHandle::Impl::InitProtocol(SAI_HandleTypeDef *hsai, SaiHandle::Config::Protocol protocol, uint32_t datasize, uint32_t nbslot)
+{
+    HAL_StatusTypeDef status;
+
+    /* Check the parameters */
+    assert_param(IS_SAI_PROTOCOL_DATASIZE(datasize));
+
+    switch (protocol)
+    {
+    case SaiHandle::Config::Protocol::STEREO_ACTIVE_LOW_I2S :
+        status = HAL_SAI_InitProtocol(hsai, SAI_I2S_STANDARD, datasize, nbslot);
+    break;
+    case SaiHandle::Config::Protocol::STEREO_ACTIVE_HIGH_MSB :
+        status = HAL_SAI_InitProtocol(hsai, SAI_I2S_MSBJUSTIFIED, datasize, nbslot);
+    break;
+    case SaiHandle::Config::Protocol::STEREO_ACTIVE_HIGH_LSB :
+        status = HAL_SAI_InitProtocol(hsai, SAI_I2S_LSBJUSTIFIED, datasize, nbslot);
+    break;
+    // If TDM first define frame sync polarity and offset.
+    case SaiHandle::Config::Protocol::TDM_ACTIVE_HIGH_MSB :
+        hsai->FrameInit.FSPolarity     = SAI_FS_ACTIVE_HIGH;
+        hsai->FrameInit.FSOffset       = SAI_FS_FIRSTBIT;
+        status = InitTDM(hsai, datasize, nbslot);
+    break;
+    case SaiHandle::Config::Protocol::TDM_ACTIVE_HIGH_I2S :
+        hsai->FrameInit.FSPolarity     = SAI_FS_ACTIVE_HIGH;
+        hsai->FrameInit.FSOffset       = SAI_FS_BEFOREFIRSTBIT;
+        status = InitTDM(hsai, datasize, nbslot);
+    break;
+    case SaiHandle::Config::Protocol::TDM_ACTIVE_LOW_I2S :
+        hsai->FrameInit.FSPolarity     = SAI_FS_ACTIVE_LOW;
+        hsai->FrameInit.FSOffset       = SAI_FS_BEFOREFIRSTBIT;
+        status = InitTDM(hsai, datasize, nbslot);
+    break;
+    default :
+        status = HAL_ERROR;
+    break;
+    }
+
+    if (status == HAL_OK)
+    {
+        status = HAL_SAI_Init(hsai);
+    }
+
+    return status;
+}
+
+HAL_StatusTypeDef SaiHandle::Impl::InitTDM(SAI_HandleTypeDef *hsai, uint32_t datasize, uint32_t nbslot)
+{
+    HAL_StatusTypeDef status = HAL_OK;
+
+    hsai->Init.Protocol            = SAI_FREE_PROTOCOL;
+    hsai->Init.FirstBit            = SAI_FIRSTBIT_MSB;
+    /* Compute ClockStrobing according AudioMode */
+    if ((hsai->Init.AudioMode == SAI_MODEMASTER_TX) || (hsai->Init.AudioMode == SAI_MODESLAVE_TX))
+    {
+        /* Transmit */
+        hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_RISINGEDGE;
+    }
+    else
+    {
+        /* Receive */
+        // hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_FALLINGEDGE;
+        hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_RISINGEDGE;
+    }
+    hsai->FrameInit.FSDefinition   = SAI_FS_STARTFRAME;
+    //   hsai->FrameInit.FSPolarity     = SAI_FS_ACTIVE_HIGH; // already defined outside
+    //   hsai->FrameInit.FSOffset       = SAI_FS_BEFOREFIRSTBIT; // already defined outside
+    hsai->FrameInit.ActiveFrameLength = 13;
+    hsai->SlotInit.FirstBitOffset  = 0;
+    hsai->SlotInit.SlotNumber      = nbslot;
+    hsai->SlotInit.SlotActive      = SAI_SLOTACTIVE_ALL;
+
+    switch (datasize)
+    {
+        case SAI_PROTOCOL_DATASIZE_16BIT:
+        hsai->Init.DataSize = SAI_DATASIZE_16;
+        hsai->FrameInit.FrameLength = 16U * nbslot;
+        hsai->SlotInit.SlotSize = SAI_SLOTSIZE_16B;
+        break;
+        case SAI_PROTOCOL_DATASIZE_16BITEXTENDED :
+        hsai->Init.DataSize = SAI_DATASIZE_16;
+        hsai->FrameInit.FrameLength = 32U * nbslot;
+        hsai->SlotInit.SlotSize = SAI_SLOTSIZE_32B;
+        break;
+        case SAI_PROTOCOL_DATASIZE_24BIT :
+        hsai->Init.DataSize = SAI_DATASIZE_24;
+        hsai->FrameInit.FrameLength = 32U * nbslot;
+        hsai->SlotInit.SlotSize = SAI_SLOTSIZE_32B;
+        break;
+        case SAI_PROTOCOL_DATASIZE_32BIT:
+        hsai->Init.DataSize = SAI_DATASIZE_32;
+        hsai->FrameInit.FrameLength = 32U * nbslot;
+        hsai->SlotInit.SlotSize = SAI_SLOTSIZE_32B;
+        break;
+        default :
+        status = HAL_ERROR;
+        break;
+    }
+
+    return status;
 }
 
 // ================================================================
@@ -526,12 +712,12 @@ extern "C" void HAL_SAI_RxCpltCallback(SAI_HandleTypeDef* hsai)
 {
     if(hsai->Instance == SAI1_Block_A || hsai->Instance == SAI1_Block_B)
     {
-        sai_handles[0].dma_offset = sai_handles[0].buff_size_ / 2;
+        sai_handles[0].dma_offset = sai_handles[0].double_buff_size_ / 2;
         sai_handles[0].InternalCallback(sai_handles[0].dma_offset);
     }
     else if(hsai->Instance == SAI2_Block_A || hsai->Instance == SAI2_Block_B)
     {
-        sai_handles[1].dma_offset = sai_handles[1].buff_size_ / 2;
+        sai_handles[1].dma_offset = sai_handles[1].double_buff_size_ / 2;
         sai_handles[1].InternalCallback(sai_handles[1].dma_offset);
     }
 }
@@ -556,10 +742,10 @@ const SaiHandle::Config& SaiHandle::GetConfig() const
 
 SaiHandle::Result SaiHandle::StartDma(int32_t*            buffer_rx,
                                       int32_t*            buffer_tx,
-                                      size_t              size,
+                                      size_t              blocksize,
                                       CallbackFunctionPtr callback)
 {
-    return pimpl_->StartDmaTransfer(buffer_rx, buffer_tx, size, callback);
+    return pimpl_->StartDmaTransfer(buffer_rx, buffer_tx, blocksize, callback);
 }
 
 SaiHandle::Result SaiHandle::StopDma()
@@ -585,6 +771,11 @@ float SaiHandle::GetBlockRate()
 size_t SaiHandle::GetOffset() const
 {
     return pimpl_->dma_offset;
+}
+
+size_t SaiHandle::GetBuffsize() const
+{
+    return pimpl_->double_buff_size_;
 }
 
 
