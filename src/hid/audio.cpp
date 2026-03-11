@@ -51,7 +51,7 @@ class AudioHandle::Impl
     AudioHandle::Result SetBlockSize(size_t size)
     {
         size_t maxSize_sai_1    = kAudioMaxBufferSize / (size_t)sai1_.GetConfig().channel_amount;
-        size_t maxSize_sai_2    = kAudioMaxBufferSize / (size_t)sai2_.GetConfig().channel_amount;
+        size_t maxSize_sai_2    = kAudioMaxBufferSize / (sai2_.IsInitialized() ? (size_t)sai2_.GetConfig().channel_amount : 1);
         size_t maxSize          = maxSize_sai_1 < maxSize_sai_2 ? maxSize_sai_1 : maxSize_sai_2; // get lowest
         config_.blocksize       = size <= maxSize ? size : maxSize;
         return size <= maxSize ? AudioHandle::Result::OK
@@ -334,11 +334,11 @@ void AudioHandle::Impl::InternalCallbackDeinterleaving(int32_t* in, int32_t* out
 
     AudioCallback cb = (AudioCallback)audio_handle.callback_;
     
-    size_t buffer_offset_2      = audio_handle.sai2_.GetOffset();
+    size_t buffer_offset_2      = audio_handle.sai2_.IsInitialized() ? audio_handle.sai2_.GetOffset() : 0;
     // function parameters, but for sai 2.
-    int32_t* sai_2_in           = audio_handle.buff_rx_[1] + buffer_offset_2;
-    int32_t* sai_2_out           = audio_handle.buff_tx_[1] + buffer_offset_2;
-    size_t frame_size_2         = audio_handle.sai2_.GetBuffsize() / 2;
+    int32_t* sai_2_in           = (audio_handle.sai2_.IsInitialized() ? audio_handle.buff_rx_[1] : nullptr) + buffer_offset_2;
+    int32_t* sai_2_out          = (audio_handle.sai2_.IsInitialized() ? audio_handle.buff_tx_[1] : nullptr) + buffer_offset_2;
+    size_t frame_size_2         = (audio_handle.sai2_.IsInitialized() ? audio_handle.sai2_.GetBuffsize() : 0) / 2;
 
     // Prepare IO buffers for Daisy callback.
     size_t blocksize = audio_handle.config_.blocksize;
@@ -355,7 +355,7 @@ void AudioHandle::Impl::InternalCallbackDeinterleaving(int32_t* in, int32_t* out
     
     // Deinterleave and scale from input
     const size_t chns_1 = (size_t)audio_handle.sai1_.GetConfig().channel_amount;
-    const size_t chns_2 = (size_t)audio_handle.sai2_.GetConfig().channel_amount;
+    const size_t chns_2 = chns - chns_1;
     const float input_total_scale_recip = S322F_SCALE * audio_handle.postgain_recip_;
 
     // sai 1 input

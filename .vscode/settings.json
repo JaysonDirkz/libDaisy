@@ -64,7 +64,9 @@
         "shared_mutex": "cpp",
         "variant": "cpp",
         "ranges": "cpp",
-        "xiosbase": "cpp"
+        "xiosbase": "cpp",
+        "xstring": "cpp",
+        "xutility": "cpp"
     },
     "editor.tokenColorCustomizations": {
         "textMateRules": [

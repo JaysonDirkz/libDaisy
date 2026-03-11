@@ -380,7 +380,7 @@ float SaiHandle::Impl::GetSampleRate()
         case Config::SampleRate::SAI_32KHZ: return 32000.f;
         case Config::SampleRate::SAI_48KHZ: return 48000.f;
         case Config::SampleRate::SAI_96KHZ: return 96000.f;
-        case Config::SampleRate::SAI_192KHZ: return 192000.f;
+        // case Config::SampleRate::SAI_192KHZ: return 192000.f;
         default: return 48000.f;
     }
 }
