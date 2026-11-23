@@ -574,18 +574,20 @@ HAL_StatusTypeDef SaiHandle::Impl::InitTDM(SAI_HandleTypeDef *hsai, uint32_t dat
     if ((hsai->Init.AudioMode == SAI_MODEMASTER_TX) || (hsai->Init.AudioMode == SAI_MODESLAVE_TX))
     {
         /* Transmit */
-        hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_RISINGEDGE;
+        // hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_RISINGEDGE;
+        hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_FALLINGEDGE;
     }
     else
     {
         /* Receive */
-        // hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_FALLINGEDGE;
-        hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_RISINGEDGE;
+        hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_FALLINGEDGE;
+        // hsai->Init.ClockStrobing     = SAI_CLOCKSTROBING_RISINGEDGE;
     }
     hsai->FrameInit.FSDefinition   = SAI_FS_STARTFRAME;
+    // hsai->FrameInit.FSDefinition   = SAI_FS_CHANNEL_IDENTIFICATION;
     //   hsai->FrameInit.FSPolarity     = SAI_FS_ACTIVE_HIGH; // already defined outside
-    //   hsai->FrameInit.FSOffset       = SAI_FS_BEFOREFIRSTBIT; // already defined outside
-    hsai->FrameInit.ActiveFrameLength = 13;
+    // hsai->FrameInit.FSOffset       = SAI_FS_BEFOREFIRSTBIT; // already defined outside
+    // hsai->FrameInit.ActiveFrameLength = 13;
     hsai->SlotInit.FirstBitOffset  = 0;
     hsai->SlotInit.SlotNumber      = nbslot;
     hsai->SlotInit.SlotActive      = SAI_SLOTACTIVE_ALL;
@@ -616,6 +618,8 @@ HAL_StatusTypeDef SaiHandle::Impl::InitTDM(SAI_HandleTypeDef *hsai, uint32_t dat
         status = HAL_ERROR;
         break;
     }
+
+    hsai->FrameInit.ActiveFrameLength = hsai->FrameInit.FrameLength / 2;
 
     return status;
 }
