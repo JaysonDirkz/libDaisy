@@ -5,8 +5,7 @@ TARGET = AudioPassThru_Multichannel
 CPP_SOURCES = AudioPassThru_Multichannel.cpp
 
 # Library Locations
-LIBDAISY_DIR = ../../../libDaisy/
-DAISYSP_DIR = ../../../DaisySP/
+LIBDAISY_DIR = ../..
 
 # Core location, and generic Makefile.
 SYSTEM_FILES_DIR = $(LIBDAISY_DIR)/core
