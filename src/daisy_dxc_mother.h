@@ -182,8 +182,9 @@ struct DaisyDxcMother {
     DaisySeed seed;
     CodecDxcMother codec;
 
-    void Init() {
-	    seed.Init(); //this inits seed
+    // boost: de processor op 480 MHz in plaats van 400 MHz (zie DaisySeed::Init)
+    void Init(bool boost = false) {
+	    seed.Init(boost); //this inits seed
         codec.Init_1();
 
         /**
