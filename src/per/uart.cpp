@@ -1109,6 +1109,19 @@ extern "C" void HAL_UART_RxHalfCpltCallback(UART_HandleTypeDef* huart)
 
 extern "C" void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart)
 {
+    /** In listener mode (circular DMA reception) the HAL stops the reception
+     *  on a receive error (framing, noise, overrun), e.g. when a cable is
+     *  plugged in or out. Restart it, or nothing is received until a reset.
+     */
+    auto* handle = MapInstanceToHandle(huart->Instance);
+    if(handle && handle->listener_mode_)
+    {
+        handle->DmaListenStart(handle->circular_rx_buff_,
+                               handle->circular_rx_total_size_,
+                               handle->circular_rx_callback_,
+                               handle->circular_rx_context_);
+        return;
+    }
     /** TODO: This hooks into the "Normal" DMA completion, 
      *  might want to change this to have a different fallthrough
      *  for "listener_mode_"
