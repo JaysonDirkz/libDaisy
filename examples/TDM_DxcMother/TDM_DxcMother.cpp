@@ -24,9 +24,16 @@ void AudioCallback(AudioHandle::InputBuffer  in,
                    AudioHandle::OutputBuffer out,
                    size_t                    size)
 {
-    for(size_t ch = 0; ch < 10; ch++)
+    // Seed codec: straight through
+    for(size_t ch = 0; ch < 2; ch++)
         for(size_t i = 0; i < size; i++)
             out[ch][i] = in[ch][i];
+
+    // DXC Mother: make up the AK4438 output stage level (see
+    // CodecDxcMother::DAC_MAKEUP_GAIN) so all 10 channels have the same scale
+    for(size_t ch = 2; ch < 10; ch++)
+        for(size_t i = 0; i < size; i++)
+            out[ch][i] = in[ch][i] * CodecDxcMother::DAC_MAKEUP_GAIN;
 }
 
 int main(void)

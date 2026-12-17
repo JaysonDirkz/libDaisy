@@ -73,6 +73,18 @@ struct CodecDxcMother {
         uint8_t registerData;
     };
 
+    // ADAU1979 post-ADC gain: 0xA0 = 0 dB, each code lower adds 0.375 dB.
+    // The input stage (0.24x, single-ended into a 12.72 Vpp differential
+    // full scale) reads ~2.5 dB low compared with the Seed codec inputs;
+    // 0x99 = +2.625 dB makes in[2..9] match in[0..1]. Costs no headroom:
+    // single-ended drive already tops out at -6.16 dBFS.
+    static constexpr uint8_t POSTADC_GAIN = 0x99;
+
+    // The AK4438 output stage reads ~2.5 dB low compared with the Seed codec
+    // outputs and the AK4438 cannot boost (ATT max = 0 dB). Multiply
+    // out[2..9] by this in the audio callback to match out[0..1].
+    static constexpr float DAC_MAKEUP_GAIN = 1.33f;
+
     inline static DeviceRegister adc_register_data[] = {
     //  {device adress,   register adress,    register data},
 
@@ -83,6 +95,10 @@ struct CodecDxcMother {
         {Device::ADAU1979_1,    ADAU1979_register::SAI_CTRL1,          0b00001000},
         {Device::ADAU1979_1,    ADAU1979_register::SAI_CMAP12,         0b00010000},
         {Device::ADAU1979_1,    ADAU1979_register::SAI_CMAP34,         0b00110010},
+        {Device::ADAU1979_1,    ADAU1979_register::POSTADC_GAIN1,      POSTADC_GAIN},
+        {Device::ADAU1979_1,    ADAU1979_register::POSTADC_GAIN2,      POSTADC_GAIN},
+        {Device::ADAU1979_1,    ADAU1979_register::POSTADC_GAIN3,      POSTADC_GAIN},
+        {Device::ADAU1979_1,    ADAU1979_register::POSTADC_GAIN4,      POSTADC_GAIN},
         {Device::ADAU1979_1,    ADAU1979_register::DC_HPF_CAL,         0b00000000},
 
         {Device::ADAU1979_2,    ADAU1979_register::M_POWER,            0b00000001},
@@ -92,6 +108,10 @@ struct CodecDxcMother {
         {Device::ADAU1979_2,    ADAU1979_register::SAI_CTRL1,          0b00001000},
         {Device::ADAU1979_2,    ADAU1979_register::SAI_CMAP12,         0b01010100},
         {Device::ADAU1979_2,    ADAU1979_register::SAI_CMAP34,         0b01110110},
+        {Device::ADAU1979_2,    ADAU1979_register::POSTADC_GAIN1,      POSTADC_GAIN},
+        {Device::ADAU1979_2,    ADAU1979_register::POSTADC_GAIN2,      POSTADC_GAIN},
+        {Device::ADAU1979_2,    ADAU1979_register::POSTADC_GAIN3,      POSTADC_GAIN},
+        {Device::ADAU1979_2,    ADAU1979_register::POSTADC_GAIN4,      POSTADC_GAIN},
         {Device::ADAU1979_2,    ADAU1979_register::DC_HPF_CAL,         0b00000000},
     };
 
