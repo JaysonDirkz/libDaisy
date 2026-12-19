@@ -1,6 +1,9 @@
 # Project Name
 TARGET = TDM_DxcMother
 
+# Runs from SRAM via the Daisy bootloader (make program-dfu)
+APP_TYPE = BOOT_SRAM
+
 # Sources
 CPP_SOURCES = TDM_DxcMother.cpp
 
