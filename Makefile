@@ -48,6 +48,7 @@ hid/parameter \
 hid/rgb_led \
 hid/switch \
 hid/usb \
+hid/usb_audio \
 hid/usb_midi \
 hid/wavplayer \
 hid/logger \
