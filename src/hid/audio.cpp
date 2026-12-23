@@ -431,7 +431,13 @@ void AudioHandle::Impl::InternalCallbackDeinterleaving(int32_t* in, int32_t* out
 
     AudioCallback cb = (AudioCallback)audio_handle.callback_;
     
-    size_t buffer_offset_2      = audio_handle.sai2_.IsInitialized() ? audio_handle.sai2_.GetOffset() : 0;
+    // Which half of the sai 2 buffers belongs to this block: the same half as sai 1. Both SAIs run from the same
+    // clock and start right after each other with the same blocksize, so they stay in step.
+    // Don't use sai2_.GetOffset() here: the sai 2 DMA interrupt sets it only a few us away from this interrupt. When
+    // another interrupt (USB, UART) delays both, sai 1 goes first (lower IRQ number) and the offset is still that of
+    // the previous block: one block goes to the wrong half, a click on all sai 2 channels.
+    const bool second_half      = in != audio_handle.buff_rx_[0];
+    size_t buffer_offset_2      = (audio_handle.sai2_.IsInitialized() && second_half) ? audio_handle.sai2_.GetBuffsize() / 2 : 0;
     // function parameters, but for sai 2.
     int32_t* sai_2_in           = (audio_handle.sai2_.IsInitialized() ? audio_handle.buff_rx_[1] : nullptr) + buffer_offset_2;
     int32_t* sai_2_out          = (audio_handle.sai2_.IsInitialized() ? audio_handle.buff_tx_[1] : nullptr) + buffer_offset_2;
