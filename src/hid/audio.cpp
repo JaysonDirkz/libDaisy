@@ -1,4 +1,5 @@
 #include "hid/audio.h"
+#include <string.h>
 
 namespace daisy
 {
@@ -338,6 +339,33 @@ static inline void CopyWords(int32_t* __restrict dst, const int32_t* __restrict 
         dst[i] = src[i];
 }
 
+// int32 -> float in [-1, 1) in one instruction: the same bits as (float)x * 2^-31.
+static inline float Q31ToFloat(int32_t x)
+{
+    float f;
+    memcpy(&f, &x, sizeof f);
+    asm("vcvt.f32.s32 %0, %0, #31" : "+t"(f));
+    return f;
+}
+
+// float -> int32, rounded towards zero. The instruction saturates and turns NaN into 0; a C cast leaves both undefined.
+static inline int32_t FloatToInt(float f)
+{
+    int32_t x;
+    asm("vcvt.s32.f32 %0, %0" : "+t"(f));
+    memcpy(&x, &f, sizeof x);
+    return x;
+}
+
+// The same bits as FloatToInt(f * 2^31), in one instruction.
+static inline int32_t FloatToQ31(float f)
+{
+    int32_t x;
+    asm("vcvt.s32.f32 %0, %0, #31" : "+t"(f));
+    memcpy(&x, &f, sizeof x);
+    return x;
+}
+
 // Interleaved SAI samples <-> one float buffer per channel.
 // Loops over frame and channel instead of i / chns and i % chns per sample (a run-time division):
 // fixed channel counts (2 = Seed codec, 8 = TDM) let the compiler unroll the channel loop.
@@ -356,6 +384,15 @@ static inline void DeinterleaveInputN(const int32_t* __restrict src,
             dst[c][f] = (float)(src[c] << shift) * scale;
 }
 
+// 32 bit samples at unity gain (the TDM codecs)
+template <size_t N>
+static inline void DeinterleaveQ31(const int32_t* __restrict src, float* const* dst, size_t frames)
+{
+    for(size_t f = 0; f < frames; ++f, src += N)
+        for(size_t c = 0; c < N; ++c)
+            dst[c][f] = Q31ToFloat(src[c]);
+}
+
 static inline void DeinterleaveInput(const int32_t* src,
                                      float* const*  dst,
                                      size_t         size,
@@ -370,6 +407,8 @@ static inline void DeinterleaveInput(const int32_t* src,
     static int32_t raw[kAudioMaxBufferSize];
     const size_t   frames = size / chns;
     CopyWords(raw, src, frames * chns);
+    if(chns == 8 && shift == 0 && scale == S322F_SCALE)
+        return DeinterleaveQ31<8>(raw, dst, frames);
     switch(chns)
     {
         case 2: DeinterleaveInputN<2>(raw, dst, frames, chns, shift, scale); break;
@@ -378,7 +417,11 @@ static inline void DeinterleaveInput(const int32_t* src,
     }
 }
 
-template <size_t N>
+// The range is limited after the conversion, on integers: that takes about half the time of two float compares per
+// sample. The result is the same, bit for bit: rounding never changes the order of two values, so limiting before or after
+// makes no difference, and a value too large for an int32 saturates in the conversion.
+// kUnity: adjust is 1. kQ31: also float2int is 2^31.
+template <size_t N, bool kUnity, bool kQ31>
 static inline void InterleaveOutputN(float* const*       src,
                                      int32_t* __restrict dst,
                                      size_t              frames,
@@ -386,17 +429,17 @@ static inline void InterleaveOutputN(float* const*       src,
                                      float               adjust,
                                      float               float2int)
 {
-    const size_t n = N ? N : chns;
+    const size_t  n  = N ? N : chns;
+    const int32_t lo = FloatToInt(FBIPMIN * float2int);
+    const int32_t hi = FloatToInt(FBIPMAX * float2int);
     for(size_t f = 0; f < frames; ++f, dst += n)
         for(size_t c = 0; c < n; ++c)
         {
-            // output adjust
-            float fout_limited = src[c][f] * adjust;
-            // range limiting
-            fout_limited = fout_limited <= FBIPMIN ? FBIPMIN : fout_limited;
-            fout_limited = fout_limited >= FBIPMAX ? FBIPMAX : fout_limited;
-            // conversion float to int
-            dst[c] = (int32_t)(fout_limited * float2int);
+            const float v = src[c][f];
+            int32_t     x = kQ31 ? FloatToQ31(v) : FloatToInt((kUnity ? v : v * adjust) * float2int);
+            x             = x < lo ? lo : x;
+            x             = x > hi ? hi : x;
+            dst[c]        = x;
         }
 }
 
@@ -410,12 +453,13 @@ static inline void InterleaveOutput(float* const* src,
     if(chns == 0)
         return;
     const size_t frames = size / chns;
-    switch(chns)
-    {
-        case 2: InterleaveOutputN<2>(src, dst, frames, chns, adjust, float2int); break;
-        case 8: InterleaveOutputN<8>(src, dst, frames, chns, adjust, float2int); break;
-        default: InterleaveOutputN<0>(src, dst, frames, chns, adjust, float2int); break;
-    }
+    const bool unity = adjust == 1.f;
+    if(chns == 8 && unity && float2int == F2S32_SCALE)
+        InterleaveOutputN<8, true, true>(src, dst, frames, chns, adjust, float2int);
+    else if(chns == 2 && unity)
+        InterleaveOutputN<2, true, false>(src, dst, frames, chns, adjust, float2int);
+    else
+        InterleaveOutputN<0, false, false>(src, dst, frames, chns, adjust, float2int);
 }
 
 void AudioHandle::Impl::InternalCallbackDeinterleaving(int32_t* in, int32_t* out, size_t framebuffer_size)
