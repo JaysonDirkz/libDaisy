@@ -195,6 +195,10 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
         default: break;
     }
 
+    // MCLK is 512 * fs, except at 96 kHz: 49.152 MHz is more than codecs accept, so 256 * fs there (as at 48 kHz: 24.576 MHz).
+    const uint32_t mck_oversampling = config.sr == Config::SampleRate::SAI_96KHZ ? SAI_MCK_OVERSAMPLING_DISABLE
+                                                                                : SAI_MCK_OVERSAMPLING_ENABLE;
+
     // Generic Inits that we don't have API control over.
     // A
     sai_a_handle_.Init.OutputDrive    = SAI_OUTPUTDRIVE_DISABLE;
@@ -204,7 +208,7 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
     sai_a_handle_.Init.MonoStereoMode = SAI_STEREOMODE;
     sai_a_handle_.Init.CompandingMode = SAI_NOCOMPANDING;
     sai_a_handle_.Init.TriState       = SAI_OUTPUT_NOTRELEASED;
-    sai_a_handle_.Init.MckOverSampling= SAI_MCK_OVERSAMPLING_ENABLE;
+    sai_a_handle_.Init.MckOverSampling= mck_oversampling;
     // B
     sai_b_handle_.Init.OutputDrive    = SAI_OUTPUTDRIVE_DISABLE;
     sai_b_handle_.Init.NoDivider      = SAI_MASTERDIVIDER_ENABLE;
@@ -213,7 +217,7 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
     sai_b_handle_.Init.MonoStereoMode = SAI_STEREOMODE;
     sai_b_handle_.Init.CompandingMode = SAI_NOCOMPANDING;
     sai_b_handle_.Init.TriState       = SAI_OUTPUT_NOTRELEASED;
-    sai_b_handle_.Init.MckOverSampling= SAI_MCK_OVERSAMPLING_ENABLE;
+    sai_b_handle_.Init.MckOverSampling= mck_oversampling;
 
     if(InitProtocol(&sai_a_handle_, config.a_protocol, bd, nbslot) != HAL_OK)
     // if(InitSaiHAL(&sai_a_handle_, config.a_format, bd, nbslot) != HAL_OK)

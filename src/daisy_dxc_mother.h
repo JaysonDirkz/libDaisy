@@ -139,8 +139,36 @@ struct CodecDxcMother {
         {Device::AK4438,      AK4438_register::R4CH_ATT,           0b11111111},
     };
 
-    void Init_1() {
-        i2c_bus_init();
+    using SampleRate = SaiHandle::Config::SampleRate;
+
+    // Sample rates the codecs support on this board. 192 kHz is not one of them: the AK4438 takes only
+    // 4 channels per data line there, and all 8 are on one line.
+    static bool Supports(SampleRate sr) {
+        return sr == SampleRate::SAI_16KHZ || sr == SampleRate::SAI_32KHZ
+            || sr == SampleRate::SAI_48KHZ || sr == SampleRate::SAI_96KHZ;
+    }
+
+    // Register values that depend on the sample rate. MCLK is 512 * fs, at 96 kHz 256 * fs (see sai.cpp).
+    void SetSampleRate(SampleRate sr) {
+        // ADAU1979: PLL for the MCLK frequency (001: 8.192 MHz, 011: 16.384 and 24.576 MHz) and the range of fs
+        const uint8_t pll = sr == SampleRate::SAI_16KHZ ? 0b01000001 : 0b01000011;
+        const uint8_t fs  = sr == SampleRate::SAI_16KHZ ? 0b001 : sr == SampleRate::SAI_96KHZ ? 0b011 : 0b010;
+        for ( DeviceRegister & reg : adc_register_data ) {
+            if ( reg.registerAddress == ADAU1979_register::PLL_CONTROL ) reg.registerData = pll;
+            if ( reg.registerAddress == ADAU1979_register::SAI_CTRL0 )   reg.registerData = 0b00011000 | fs;
+        }
+        // AK4438: up to 48 kHz it detects the speed mode itself; double speed is set by hand (256 * fs is ambiguous)
+        const bool twice = sr == SampleRate::SAI_96KHZ;
+        dac_control_1 = twice ? 0b00001100 : 0b10001100;
+        for ( DeviceRegister & reg : dac_register_data ) {
+            if ( reg.registerAddress == AK4438_register::CONTROL_1 ) reg.registerData = dac_control_1;
+            if ( reg.registerAddress == AK4438_register::CONTROL_2 ) reg.registerData = twice ? 0b00101010 : 0b00100010;
+        }
+    }
+
+    // Before the clocks start or change: the DAC registers, with the DAC held in reset
+    void Init_1(bool bus = true) {
+        if ( bus ) i2c_bus_init();
         i2c_transmit(dac_register_data, sizeof(dac_register_data) / sizeof(dac_register_data[0]));
         System::Delay(10);
     }
@@ -152,7 +180,7 @@ struct CodecDxcMother {
         // Init adc through I2C.
         i2c_transmit(adc_register_data, sizeof(adc_register_data) / sizeof(adc_register_data[0]));
         // Reset dac, prevents digital startup noise
-        DeviceRegister ak4438_reset = {Device::AK4438, AK4438_register::CONTROL_1, 0b10001101};
+        DeviceRegister ak4438_reset = {Device::AK4438, AK4438_register::CONTROL_1, (uint8_t)(dac_control_1 | 1)};
         i2c_transmit(&ak4438_reset, 1);
 
         // System::Delay(100);
@@ -166,6 +194,7 @@ struct CodecDxcMother {
 
     private:
     I2CHandle i2c_handle;
+    uint8_t dac_control_1 = 0b10001100;
 
     void i2c_bus_init() {
         daisy::I2CHandle::Config i2c_config;
@@ -246,6 +275,18 @@ struct DaisyDxcMother {
     void StartAudio(AudioHandle::AudioCallback cb) {
         seed.StartAudio(cb);
         codec.Init_2();
+    }
+
+    // Another sample rate and block size while running. Stops the audio; call StartAudio() afterwards.
+    // False if the codecs or the audio buffers don't support it (nothing changes then).
+    bool ChangeAudio(SaiHandle::Config::SampleRate sr, size_t blocksize) {
+        if ( !CodecDxcMother::Supports(sr) || blocksize < 1 || blocksize > 128 ) return false;
+        seed.StopAudio();
+        codec.SetSampleRate(sr);
+        codec.Init_1(false);
+        seed.SetAudioSampleRate(sr);
+        seed.SetAudioBlockSize(blocksize);
+        return true;
     }
 };
 

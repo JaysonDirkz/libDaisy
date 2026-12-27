@@ -10,18 +10,19 @@ namespace daisy
 // in the interest in encourage newcomers, and this also being an audio-centric platform
 // these buffers will always be present, and usable.
 //
-static const size_t kAudioMaxDoubleBufferSize     = 1024;
-static const size_t kAudioMaxBufferSize = kAudioMaxDoubleBufferSize / 2;
-static const size_t saiPeripheralAmount     = 2;
+// Words per double buffer. The second SAI can carry 8 channels (TDM): 2048 words is a block of 128.
+static const size_t kAudioDoubleBufferSize[2] = {1024, 2048};
+static const size_t kAudioMaxBufferSize       = 2048 / 2;
+static const size_t saiPeripheralAmount       = 2;
 
 // Static Global Buffers
 // 8kB in SRAM1, non-cached memory
 // 1k samples in, 1k samples out, 4 bytes per sample.
 // One buffer per sai peripheral (Interleaved on hardware)
-static int32_t DMA_BUFFER_MEM_SECTION
-    dsy_audio_rx_buffer[saiPeripheralAmount][kAudioMaxDoubleBufferSize];
-static int32_t DMA_BUFFER_MEM_SECTION
-    dsy_audio_tx_buffer[saiPeripheralAmount][kAudioMaxDoubleBufferSize];
+static int32_t DMA_BUFFER_MEM_SECTION dsy_audio_rx_buffer_1[1024];
+static int32_t DMA_BUFFER_MEM_SECTION dsy_audio_tx_buffer_1[1024];
+static int32_t DMA_BUFFER_MEM_SECTION dsy_audio_rx_buffer_2[2048];
+static int32_t DMA_BUFFER_MEM_SECTION dsy_audio_tx_buffer_2[2048];
 
 // ================================================================
 // Private Implementation Definition
@@ -50,8 +51,8 @@ class AudioHandle::Impl
 
     AudioHandle::Result SetBlockSize(size_t size)
     {
-        size_t maxSize_sai_1    = kAudioMaxBufferSize / (size_t)sai1_.GetConfig().channel_amount;
-        size_t maxSize_sai_2    = kAudioMaxBufferSize / (sai2_.IsInitialized() ? (size_t)sai2_.GetConfig().channel_amount : 1);
+        size_t maxSize_sai_1    = kAudioDoubleBufferSize[0] / 2 / (size_t)sai1_.GetConfig().channel_amount;
+        size_t maxSize_sai_2    = kAudioDoubleBufferSize[1] / 2 / (sai2_.IsInitialized() ? (size_t)sai2_.GetConfig().channel_amount : 1);
         size_t maxSize          = maxSize_sai_1 < maxSize_sai_2 ? maxSize_sai_1 : maxSize_sai_2; // get lowest
         config_.blocksize       = size <= maxSize ? size : maxSize;
         return size <= maxSize ? AudioHandle::Result::OK
@@ -142,8 +143,8 @@ AudioHandle::Result AudioHandle::Impl::Init(const AudioHandle::Config config,
     {
         return Result::ERR;
     }
-    buff_rx_[0] = dsy_audio_rx_buffer[0];
-    buff_tx_[0] = dsy_audio_tx_buffer[0];
+    buff_rx_[0] = dsy_audio_rx_buffer_1;
+    buff_tx_[0] = dsy_audio_tx_buffer_1;
     return Result::OK;
 }
 
@@ -155,8 +156,8 @@ AudioHandle::Result AudioHandle::Impl::Init(const AudioHandle::Config config,
     input_leftshift_[1] = GetLeftshiftInput(sai2.GetConfig().bit_depth);
     output_float2int_[1] = GetScalingFloat2Int(sai2.GetConfig().bit_depth);
     sai2_       = sai2;
-    buff_rx_[1] = dsy_audio_rx_buffer[1];
-    buff_tx_[1] = dsy_audio_tx_buffer[1];
+    buff_rx_[1] = dsy_audio_rx_buffer_2;
+    buff_tx_[1] = dsy_audio_tx_buffer_2;
     // How do we want to handle the rx/tx buffs for the second peripheral of audio..?
     return Result::OK;
 }
