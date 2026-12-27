@@ -192,6 +192,31 @@ struct CodecDxcMother {
         // i2c_transmit(&ak4438_reset, 1);
     }
 
+    // The I2C pull-ups are on the codec boards, at their own 3V3: both lines high means that supply is on. Only reliable while the SAI
+    // pins are released, because those feed the codec supply through the protection diodes of the codecs (measured: 2.16 V).
+    static bool LinesHigh() {
+        const dsy_gpio_pin scl = seed::D11, sda = seed::D12;
+        return HAL_GPIO_ReadPin(dsy_hal_map_get_port(&scl), dsy_hal_map_get_pin(&scl)) == GPIO_PIN_SET
+            && HAL_GPIO_ReadPin(dsy_hal_map_get_port(&sda), dsy_hal_map_get_pin(&sda)) == GPIO_PIN_SET;
+    }
+
+    // Starts the bus again as well: lines that rose while the supply came up can leave the peripheral waiting forever
+    void BusInit() { i2c_bus_init(); }
+
+    static constexpr int kDevices = 3;
+    // Does this codec answer? With `configured`: and does it still hold what we wrote (not so after a power dip)?
+    bool Answers(int k, bool configured = false) {
+        static const uint8_t address[kDevices] = {Device::AK4438, Device::ADAU1979_1, Device::ADAU1979_2};
+        const uint8_t reg = k == 0 ? (uint8_t)AK4438_register::CONTROL_1 : (uint8_t)ADAU1979_register::SAI_CTRL0;
+        uint8_t is = 0;
+        if ( !LinesHigh() || i2c_handle.ReadDataAtAddress(address[k], reg, 1, &is, 1, 250) != I2CHandle::Result::OK ) return false;
+        if ( !configured ) return true;
+        if ( k == 0 ) return is == (uint8_t)(dac_control_1 | 1);
+        for ( const DeviceRegister & r : adc_register_data )
+            if ( r.deviceAddress == address[k] && r.registerAddress == reg ) return is == r.registerData;
+        return true;
+    }
+
     private:
     I2CHandle i2c_handle;
     uint8_t dac_control_1 = 0b10001100;
@@ -227,14 +252,20 @@ struct CodecDxcMother {
     }
 };
 
+// The codec boards have their own supply. While that is off, the SAI pins must not drive them: that half powers the AK4438, which then
+// hangs when the supply comes up, until the supply has been off again. So the pins are only connected, and SAI2 only runs, while the
+// codecs have power. The audio callback always runs, on SAI1. Call PollCodecs() from the main loop to follow the supply.
 struct DaisyDxcMother {
     DaisySeed seed;
     CodecDxcMother codec;
+    bool codecs_on = false;             // connected and configured
 
     // boost: de processor op 480 MHz in plaats van 400 MHz (zie DaisySeed::Init)
     void Init(bool boost = false) {
 	    seed.Init(boost); //this inits seed
-        codec.Init_1();
+        codec.BusInit();
+        codecs_on = CodecsPowered();
+        if ( codecs_on ) codec.Init_1(false);
 
         /**
          * Config External Codec.
@@ -259,6 +290,8 @@ struct DaisyDxcMother {
         sai_2_config.pin_config.sb   = seed::D25;
 
         seed.InitExternal(sai_2_config); // this inits the external audio interface
+        ConnectPins(codecs_on);
+        seed.EnableExternalAudio(codecs_on);
 
         seed.SetAudioBlockSize(48); // number of samples handled per callback
         seed.SetAudioSampleRate(sai_2_config.sr);
@@ -273,8 +306,34 @@ struct DaisyDxcMother {
     }
 
     void StartAudio(AudioHandle::AudioCallback cb) {
+        cb_ = cb;
         seed.StartAudio(cb);
-        codec.Init_2();
+        if ( codecs_on ) FinishCodecs();
+    }
+
+    // From the main loop, after StartAudio(). Connects the codecs when their supply comes up, releases the pins when it is gone.
+    // Takes ~40 ms when connecting, otherwise at most one short I2C read. True: the audio was stopped and started again (well under 1 ms).
+    bool PollCodecs(uint32_t now) {
+        if ( codecs_on ) {
+            if ( now - since_ < 300 ) return false;
+            since_ = now;
+            next_ = (next_ + 1) % CodecDxcMother::kDevices;
+            if ( !(present_ & (1 << next_)) ) return false;           // was already silent, or not as written, when we connected
+            if ( codec.Answers(next_, true) ) { missed_[next_] = 0; return false; }
+            if ( ++missed_[next_] < 2 ) return false;
+            SwitchCodecs(false);
+            wait_ = 1000;                                       // let the codec supply drain
+            return true;
+        }
+        if ( !CodecDxcMother::LinesHigh() ) { since_ = now; wait_ = 100; return false; }
+        if ( now - since_ < wait_ ) return false;
+        since_ = now; wait_ = 1000;
+        codec.BusInit();
+        if ( !CodecsPowered() ) return false;
+        codec.Init_1(false);
+        SwitchCodecs(true);
+        FinishCodecs();
+        return true;
     }
 
     // Another sample rate and block size while running. Stops the audio; call StartAudio() afterwards.
@@ -283,10 +342,57 @@ struct DaisyDxcMother {
         if ( !CodecDxcMother::Supports(sr) || blocksize < 1 || blocksize > 128 ) return false;
         seed.StopAudio();
         codec.SetSampleRate(sr);
-        codec.Init_1(false);
+        if ( codecs_on ) codec.Init_1(false);
         seed.SetAudioSampleRate(sr);
         seed.SetAudioBlockSize(blocksize);
         return true;
+    }
+
+    private:
+    uint32_t since_ = 0, wait_ = 100;
+    int      next_ = 0;
+    AudioHandle::AudioCallback cb_ = nullptr;
+    uint8_t  present_ = 0, missed_[CodecDxcMother::kDevices] = {};
+
+    // SAI2 can only stop while its pins are connected, so: stop, switch the pins, start
+    void SwitchCodecs(bool on) {
+        seed.StopAudio();
+        ConnectPins(on);
+        seed.EnableExternalAudio(on);
+        codecs_on = on;
+        if ( cb_ ) seed.StartAudio(cb_);
+    }
+
+    bool CodecsPowered() {
+        for ( int k = 0; k < CodecDxcMother::kDevices; k++ ) if ( codec.Answers(k) ) return true;
+        return false;
+    }
+
+    void FinishCodecs() {
+        codec.Init_2();
+        present_ = 0;
+        for ( int k = 0; k < CodecDxcMother::kDevices; k++ ) {
+            missed_[k] = 0;
+            if ( codec.Answers(k, true) ) present_ |= 1 << k;
+        }
+    }
+
+    // SAI2 pins: connected as sai.cpp does it, or released (analog, no pull-up)
+    static void ConnectPins(bool on) {
+        const dsy_gpio_pin pins[] = {seed::D24, seed::D25, seed::D26, seed::D27, seed::D28};
+        const dsy_gpio_pin sck    = seed::D28;
+        for ( const dsy_gpio_pin & p : pins ) {
+            GPIO_TypeDef* port = dsy_hal_map_get_port(&p);
+            const uint16_t pin = dsy_hal_map_get_pin(&p);
+            if ( !on ) { HAL_GPIO_DeInit(port, pin); continue; }
+            GPIO_InitTypeDef init = {};
+            init.Pin       = pin;
+            init.Mode      = GPIO_MODE_AF_PP;
+            init.Pull      = GPIO_PULLUP;
+            init.Speed     = GPIO_SPEED_FREQ_MEDIUM;
+            init.Alternate = p.port == sck.port && p.pin == sck.pin ? GPIO_AF8_SAI2 : GPIO_AF10_SAI2;
+            HAL_GPIO_Init(port, &init);
+        }
     }
 };
 

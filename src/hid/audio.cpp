@@ -39,6 +39,7 @@ class AudioHandle::Impl
     AudioHandle::Result Start(AudioHandle::AudioCallback callback);
     AudioHandle::Result Start(AudioHandle::InterleavingAudioCallback callback);
     AudioHandle::Result Stop();
+    void                EnableExternal(bool on);
     AudioHandle::Result ChangeCallback(AudioHandle::AudioCallback callback);
     AudioHandle::Result
     ChangeCallback(AudioHandle::InterleavingAudioCallback callback);
@@ -96,6 +97,7 @@ class AudioHandle::Impl
     int32_t*            buff_rx_[saiPeripheralAmount];
     int32_t*            buff_tx_[saiPeripheralAmount];
     float               postgain_recip_;
+    bool                sai2_enabled_ = true;
     float               output_adjust_;
     float               output_float2int_[saiPeripheralAmount];
     int32_t             input_leftshift_[saiPeripheralAmount];
@@ -187,7 +189,7 @@ AudioHandle::Result
 AudioHandle::Impl::Start(AudioHandle::AudioCallback callback)
 {
     // Get instance of object
-    if(sai2_.IsInitialized())
+    if(sai2_.IsInitialized() && sai2_enabled_)
     {
         // Start stream with no callback. Data will be filled externally.
         sai2_.StartDma(
@@ -216,6 +218,14 @@ AudioHandle::Impl::Start(AudioHandle::InterleavingAudioCallback callback)
     interleaved_callback_ = (void*)callback;
     callback_             = nullptr;
     return Result::OK;
+}
+
+void AudioHandle::Impl::EnableExternal(bool on)
+{
+    sai2_enabled_ = on;
+    // The callback keeps reading this buffer: silence instead of the last block over and over
+    if(!on && buff_rx_[1] != nullptr)
+        memset(buff_rx_[1], 0, kAudioDoubleBufferSize[1] * sizeof(int32_t));
 }
 
 AudioHandle::Result AudioHandle::Impl::Stop()
@@ -580,6 +590,11 @@ AudioHandle::Result
 AudioHandle::SetSampleRate(SaiHandle::Config::SampleRate samplerate)
 {
     return pimpl_->SetSampleRate(samplerate);
+}
+
+void AudioHandle::EnableExternal(bool on)
+{
+    pimpl_->EnableExternal(on);
 }
 
 AudioHandle::Result AudioHandle::Start(AudioCallback callback)

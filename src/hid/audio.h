@@ -155,6 +155,11 @@ class AudioHandle
     /** Stop the Audio*/
     Result Stop();
 
+    /** Whether Start() also starts the second SAI (on by default). Only change this while stopped.
+     ** Off: its channels stay silent and the callback runs on the first SAI alone, for an external codec without power.
+     ** A SAI whose clock pins are not connected never finishes a frame, so it can't be stopped or configured again. */
+    void EnableExternal(bool on);
+
     /** Immediatley changes the audio callback to the non-interleaving callback passed in. */
     Result ChangeCallback(AudioCallback callback);
 
