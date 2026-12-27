@@ -59,7 +59,7 @@ extern "C"
   */
 
 /*---------- -----------*/
-#define USBD_MAX_NUM_INTERFACES 3U /**< & (3 for the UAC1 audio device: AC + 2x AS; CDC uses 0..1) */
+#define USBD_MAX_NUM_INTERFACES 6U /**< & (CDC 2 + mass storage 1 + UAC1 audio 3 in one composite device) */
 /*---------- -----------*/
 #define USBD_MAX_NUM_CONFIGURATION 1U /**< & */
 /*---------- -----------*/
