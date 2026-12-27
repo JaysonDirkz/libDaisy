@@ -86,6 +86,9 @@ class DaisySeed
     /** Stops the audio if it is running. */
     void StopAudio();
 
+    /** With the audio stopped: use the external codec from the next StartAudio() on, or leave its SAI off */
+    void EnableExternalAudio(bool on) { audio_handle.EnableExternal(on); }
+
     /** Updates the Audio Sample Rate, and reinitializes.
      ** Audio must be stopped for this to work.
      */
