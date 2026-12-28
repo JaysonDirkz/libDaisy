@@ -2,15 +2,240 @@
 
 ## Unreleased
 
+<!-- Add new changes here! -->
+
+## v9.0.0
+
 ### Features
 
+- MIDI: Add ability to handle `SystemRealTime` messages from a synchronous callback (#643)
+- QSPI: Added 64kB block erase functionality (#694)
+- Logger: Added UART as a logger destination. (#700)
+- SAI: Added handling of configurations with no master (e.g. synchronous with another daisy) (#705)
+- TCA9534: Added I2C GPIO expander driver (`src/dev/tca9534.h`) with shared-bus and owned-bus init, plus `TCA9534_GPIO` example. (#706)
+- SAI: Added support for 192kHz (usable with Seed3) (#710)
+- Seed3: DaisySeed class will now detect Seed3 (#710)
+- SPI: Added configuration to SPI for SPI6 pins/clock tree. (#709)
+- Seed3 DevKits: Added new board support classes and accompanying examples for the three new DevKits (Desktop, Eurorack, and Pedal) (#717)
+
+### Bug Fixes
+
+- MIDI: Fixed bug with System Realtime messages corrupting running status (#693)
+- WavWriter: Fixed bug with final flush of data not being saved correctly and improved testing (#969)
+- PatchSM: DAC Buffer state has been updated to allow full HW output range (#630)
+- USB Device: Fixed incorrect macro name in USBD preventing user-defined string descriptors (#702)
+- ADC: Fixed scaling issue with ADCs introduced in HAL upgrade (#695)
+
+### Misc
+
+- Added several new examples including UART MIDI, WAV Writing, QSPI, and more (#697, #704)
+- Updated I2C Pin mappings to support additional I2C4 pins (#701)
+
+
+## v8.1.0
+
+### Features
+
+- Audio Files: Reworked WavPlayer, added helpful utilies for working with WAV files (WavParser, FileTable), and added examples for demonstrating their usage.
+- SDMMC: HAL_SD_ErrorCallback is now being handled to help with error handling
+  - **note**: this may cause things that would previously _stall_ indefinitely to now cause an error. Often, the error will occur in `f_sync()` or `f_close()` since that is where the disk i/o tends to occur. The SDMMC_HelloWorld example has been updated to better handle these errors.
+- MPR121: Added demonstration program using MPR121 to examples.
+
+### Bug Fixes
+
+- SDMMC: fix an issue where status flags were optimized out, resulting in very long while loops
+- CMake: The platform definition for the new FileReader in CMake is now properly set up for use in targets _outside_ of libDaisy.
+- ICM20948: Fixed an incorrect number of arguments on call to `ReadExternalRegister`.
+- MPR121: Fixed i2c i/o issues that led to problems reading correct data from the sensor.
+- version: The version.h hasn't been updated since v4.0.0 -- it has now been updated to the current version.
+
+### Bootloader
+
+- Update to v6.4. This version resolves issues related to i/o timeouts that could occur after programming devices hundreds/thousands of times with larger binary files.
+
+### New Contributors
+
+* @Brokezawa made their first contribution in https://github.com/electro-smith/libDaisy/pull/686
+* @CyberDuck79 made their first contribution in https://github.com/electro-smith/libDaisy/pull/685
+* @kaathewise made their first contribution in https://github.com/electro-smith/libDaisy/pull/688
+
+## v8.0.0
+
+### Features
+
+- SSD1307 Driver
+- Drivers for SSD1327 and the SSD1351
+- DMA support for the SPI OLED Transport Drivers
+- Configurable timing delay to the CD4021 shift register driver
+- Hardware PWM
+
+### Bug Fixes
+
+- QSPI: Fix for a known instability issue. Resolves intermittent bootup issue where QSPI could set itself to write-protected mode.
+- USB Host: Added USBH MIDI source file to CMakeLists for CMake builds
+- I2C: Fixed issue with I2C4 not working
+- I2C: **minor breaking change**: Fixed inconsistency of address-shifting of `ReadDataAtAddress` and `WriteDataAtAddress` to match the other methods.
+- MIDI: Fixed an unrecoverable crash with UART transport if the input shorted to GND for a full UART frame.
+- System: Fixed inaccurate clock division factor for `DelayMs` and `GetMs` to be correct.
+- WavWriter: Fixed bug where the last samples of the recording were not being flushed to the output file.
+
+### Other
+
+- The GPIO/Pin migration has been completed within the library, and the `dsy_gpio` and `dsy_gpio_pin` structs are deprecated.
+- Minor improvements to `daisy::Color` type
+- Added explicit setters/getters to `daisy::AnalogControl` for the scale/offset values
+- Added status check methods for USB Host
+- Improvements to CMake builds
+- README updated with links to `daisy.audio` site.
+- Improved documentation, and cleaned up WM8731 driver
+- Added Hardware PWM example
+- Added WavWriter example
+
+### Bootloader
+
+- The included bootloader binaries have been updated to v6.3 - This version integrates the above QSPI changes, and improves the boot-jump sequence for apps running directly from QSPI memory.
+
+### Migration
+
+#### I2C Address Shifting
+
+There was an inconsistency between the generic `Read` and `Write` methods that automatically left-shifted the device address by one bit, and the `ReadDataAtAddress` and `WriteDataAtAddress` functions that required the user to manually shift the address by one.
+
+The internal devices that were affected by this change have been updated internally so this change will have minimal breaking effects.
+Those devices are:
+
+- PCM3060
+- MCP23x17
+
+To migrate existing code for external device drivers any manual left-shifting of the device address for the `ReadDataAtAddress` or `WriteDataAtAddress` functions must be removed.
+
+#### GPIO and Pin
+
+Any remaining instances of `dsy_gpio` or `dsy_gpio_pin` should be converted to the newer `GPIO` and `Pin` structs.
+The constant pin references for `DaisySeed` and `DaisyPatchSM` have both been updated to the new `Pin` struct.
+
+Objects within libDaisy no longer accept the old types, and will need to be updated in application code.
+
+Here are some examples of how to migrate from the old types to the new types.
+
+```cpp
+//////////////////////////////////////////
+// Initialization:
+//////////////////////////////////////////
+// Old:
+dsy_gpio_pin pa1 = {DSY_GPIOA, 1};
+dsy_gpio gpio1;
+gpio1.mode = DSY_GPIO_OUTPUT_PP;
+gpio1.pull = DSY_GPIO_NOPULL;
+gpio1.pin = pa1;
+dsy_gpio_init(&gpio1);
+
+// New:
+Pin pa1 = Pin(PORTA, 1);
+GPIO gpio1;
+gpio1.Init(pa1, GPIO::Mode::OUTPUT, GPIO::Pull::NOPULL);
+
+//////////////////////////////////////////
+// Read
+//////////////////////////////////////////
+// Old:
+uint8_t state = dsy_gpio_read(&gpio1);
+// New:
+bool state = gpio1.Read();
+
+//////////////////////////////////////////
+// Write
+//////////////////////////////////////////
+// Old:
+dsy_gpio_write(&gpio1, 1); // HIGH
+dsy_gpio_write(&gpio1, 0); // LOW
+// New:
+gpio1.Write(true); // HIGH
+gpio1.Write(false); // LOW
+
+//////////////////////////////////////////
+// Toggle
+//////////////////////////////////////////
+// Old:
+dsy_gpio_toggle(&gpio1);
+// New:
+gpio1.Toggle();
+```
+
+### New Contributors
+
+- @a7v7 made their first contribution in https://github.com/electro-smith/libDaisy/pull/625
+- @asavartsov made their first contribution in https://github.com/electro-smith/libDaisy/pull/627
+- @takumi-ogata made their first contribution in https://github.com/electro-smith/libDaisy/pull/661
+- @cvpines made their first contribution in https://github.com/electro-smith/libDaisy/pull/667
+- @grawlinson made their first contribution in https://github.com/electro-smith/libDaisy/pull/659
+- @Alloyed made their first contribution in https://github.com/electro-smith/libDaisy/pull/655
+- @jacobvosmaer made their first contribution in https://github.com/electro-smith/libDaisy/pull/623
+
+## v7.1.0
+
+### Features
+
+* Support for MIDI via USB Host has been added. (PR #611)
+* Four new OLED fonts were added: 4x6, 4x8, 5x8, and 6x7. (PR #619)
+
+### Bugfixes
+
+* Fixed issue with posting test results for contributor PRs form forks (PR #617)
+
+## v7.0.1
+
+### Features
+- Change `AudioHandle::Config` to an aggregate type, allows for aggregate init. Doesn't break existing code.
+- Add SerialRead example, shows how to read via Serial over USB
+- Add SH1106 OLED driver
+
+### Bugfixes
+- Fix float range for `Random::GetFloat()`
+- Move SAI initialized check so it isn't a no-op
+
+## v7.0.0
+
+### Features
+- Update internal CMSIS and HAL.
+- Adds new HAL module support via `src/sys/stm32h7xx_hal_conf.h`
+  - Digital Temperature Sensor
+  - Filter Math Accelerator (FMAC)
+  - Octo-SPI Controller (OSPI)
+  - Digital Filter for Delta-Sigma Modulation
+  - CORDIC co-processor block
+- Moves relevant HAL, CMSIS, Middleware code to submodules:
+  - https://github.com/ARM-software/CMSIS_5
+  - https://github.com/STMicroelectronics/cmsis_device_h7
+  - https://github.com/STMicroelectronics/stm32h7xx_hal_driver
+  - https://github.com/ARM-software/CMSIS-DSP
+  - https://github.com/STMicroelectronics/stm32_mw_usb_device
+
+### Bugfixes
+- Very minor bugfix in CpuLoadMeter_gtest.cpp so that a number would no longer overflow when bitshifting left
+
+### Migrating
+- Updating an existing libDaisy install via `git pull` will require you to run `git restore . --recurse-submodules` before it will compile.
+  - Note, this will also undo any local changes you may have to the library. Make sure to stash those!
+- If you clone a fresh copy of libDaisy with `git clone https://www.github.com/electro-smith/libDaisy --recurse-submodules`, this will not be necessary
+- Breaking changes:
+  - `GPIO::Mode::OUTPUT_OD` renamed to `GPIO::Mode::OPEN_DRAIN` due to a name conflict collision
+  - Compiled code size has increased by up to 7%
+
+## v6.0.0
+
+### Features
+
+* bootloader: Add local BootloaderBlink example for testing the bootloader and its various configs
+* bootloader: Add four bin variants: internal / external DFU, and 10ms / 2000ms timeouts
+* core: Add USE_DAISYSP_LGPL flag to core/Makefile for DaisySP_LGPL support.
 * bootloader: added `System::BootloaderMode::DAISY`, `System::BootloaderMode::DAISY_SKIP_TIMEOUT`, and `System::BootloaderMode::DAISY_INFINITE_TIMEOUT` options to `System::ResetToBootloader` method for better firmware updating flexibility.
 
 ### Bug fixes
 
+* Fix link to electro-smith website in README
 * bootloader: pins `D0`, `D29` and `D30` are no longer stuck when using the Daisy bootloader
-
-### Migrating
+* Color: Fixed bug with init not setting the green value correctly
 
 #### Bootloader
 

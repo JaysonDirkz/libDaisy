@@ -7,9 +7,10 @@
 namespace daisy {
 
 struct CodecAk5554Ak4438 {
+    // 7-bit I2C addresses: since v8 WriteDataAtAddress/ReadDataAtAddress shift them left themselves
     enum Device {
-        AK5554      = 0b00100011,//ADC chan 1 to 4
-        AK4438      = 0b00100001,//DAC chan 1 to 8
+        AK5554      = 0x11,//ADC chan 1 to 4
+        AK4438      = 0x10,//DAC chan 1 to 8
     };
 
     struct AK5554 {

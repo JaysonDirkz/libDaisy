@@ -1,9 +1,5 @@
 #include "per/sai.h"
 #include "daisy_core.h"
-extern "C"
-{
-#include "util/hal_map.h"
-}
 
 namespace daisy
 {
@@ -103,8 +99,8 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
     double_buff_size_ = 0;
     config_    = config;
 
-    constexpr SAI_Block_TypeDef* a_instances[2] = {SAI1_Block_A, SAI2_Block_A};
-    constexpr SAI_Block_TypeDef* b_instances[2] = {SAI1_Block_B, SAI2_Block_B};
+    SAI_Block_TypeDef* a_instances[2] = {SAI1_Block_A, SAI2_Block_A};
+    SAI_Block_TypeDef* b_instances[2] = {SAI1_Block_B, SAI2_Block_B};
 
     sai_a_handle_.Instance = a_instances[sai_idx];
     sai_b_handle_.Instance = b_instances[sai_idx];
@@ -132,12 +128,15 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
             sai_a_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_96K;
             sai_b_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_96K;
             break;
-        // case Config::SampleRate::SAI_192KHZ:
-        //     sai_a_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_192K;
-        //     sai_b_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_192K;
-        //     break;
+        case Config::SampleRate::SAI_192KHZ:
+            sai_a_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_192K;
+            sai_b_handle_.Init.AudioFrequency = SAI_AUDIO_FREQUENCY_192K;
+            break;
         default: break;
     }
+    const bool both_blocks_slave = config.a_sync == Config::Sync::SLAVE
+                                   && config.b_sync == Config::Sync::SLAVE;
+
     // Audio Mode A
     if(config.a_sync == Config::Sync::MASTER)
     {
@@ -151,6 +150,8 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
         sai_a_handle_.Init.AudioMode
             = config.a_dir == Config::Direction::TRANSMIT ? SAI_MODESLAVE_TX
                                                           : SAI_MODESLAVE_RX;
+        // In external-clock dual-slave mode, Block A follows Block B since pins
+        // exposed on SOMs are mostly from the Block B.
         sai_a_handle_.Init.Synchro = SAI_SYNCHRONOUS;
     }
     // Audio Mode B
@@ -166,7 +167,9 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
         sai_b_handle_.Init.AudioMode
             = config.b_dir == Config::Direction::TRANSMIT ? SAI_MODESLAVE_TX
                                                           : SAI_MODESLAVE_RX;
-        sai_b_handle_.Init.Synchro = SAI_SYNCHRONOUS;
+        // When no channel is the master, B will remain async.
+        sai_b_handle_.Init.Synchro
+            = both_blocks_slave ? SAI_ASYNCHRONOUS : SAI_SYNCHRONOUS;
     }
 
     // FrameSync
@@ -184,7 +187,7 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
 
     // Bitdepth
     // This is currently fixed to be the same per block.
-    uint8_t  bd;
+    uint8_t  bd     = SAI_PROTOCOL_DATASIZE_16BIT;
     uint32_t nbslot = (uint32_t)config.channel_amount;
     switch(config.bit_depth)
     {
@@ -196,8 +199,9 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
     }
 
     // MCLK is 512 * fs, except at 96 kHz: 49.152 MHz is more than codecs accept, so 256 * fs there (as at 48 kHz: 24.576 MHz).
-    const uint32_t mck_oversampling = config.sr == Config::SampleRate::SAI_96KHZ ? SAI_MCK_OVERSAMPLING_DISABLE
-                                                                                : SAI_MCK_OVERSAMPLING_ENABLE;
+    // 192 kHz also uses 256 * fs, as in upstream libDaisy (Seed3 only).
+    const bool     fast             = config.sr == Config::SampleRate::SAI_96KHZ || config.sr == Config::SampleRate::SAI_192KHZ;
+    const uint32_t mck_oversampling = fast ? SAI_MCK_OVERSAMPLING_DISABLE : SAI_MCK_OVERSAMPLING_ENABLE;
 
     // Generic Inits that we don't have API control over.
     // A
@@ -238,10 +242,6 @@ SaiHandle::Result SaiHandle::Impl::Init(const SaiHandle::Config& config)
 
 SaiHandle::Result SaiHandle::Impl::DeInit()
 {
-    // Must have been initialized before deinitialization
-    if(&config_ == nullptr)
-        return Result::ERR;
-
     DeInitDma(PeripheralBlock::BLOCK_A);
     DeInitDma(PeripheralBlock::BLOCK_B);
 
@@ -346,33 +346,47 @@ SaiHandle::Impl::StartDmaTransfer(int32_t*                       buffer_rx,
     double_buff_size_ = blocksize * (size_t)config_.channel_amount * 2;
     callback_  = callback;
 
-    // This assumes there will be one master and one slave
-    if(config_.a_sync == Config::Sync::SLAVE)
+    const bool a_slave = config_.a_sync == Config::Sync::SLAVE;
+    const bool b_slave = config_.b_sync == Config::Sync::SLAVE;
+
+    auto start_block
+        = [&](SAI_HandleTypeDef* hsai, Config::Direction dir) -> bool {
+        HAL_StatusTypeDef status
+            = dir == Config::Direction::RECEIVE
+                  ? HAL_SAI_Receive_DMA(hsai, (uint8_t*)buffer_rx, double_buff_size_)
+                  : HAL_SAI_Transmit_DMA(hsai, (uint8_t*)buffer_tx, double_buff_size_);
+        return status == HAL_OK;
+    };
+
+    // Start synchronous slave before its source when there is one master/async block.
+    // In dual-slave external-clock mode, start B first because A is configured synchronous to B.
+    if(a_slave && b_slave)
     {
-        config_.a_dir == Config::Direction::RECEIVE
-            ? HAL_SAI_Receive_DMA(&sai_a_handle_, (uint8_t*)buffer_rx, double_buff_size_)
-            : HAL_SAI_Transmit_DMA(&sai_a_handle_, (uint8_t*)buffer_tx, double_buff_size_);
-        config_.b_dir == Config::Direction::RECEIVE
-            ? HAL_SAI_Receive_DMA(&sai_b_handle_, (uint8_t*)buffer_rx, double_buff_size_)
-            : HAL_SAI_Transmit_DMA(&sai_b_handle_, (uint8_t*)buffer_tx, double_buff_size_);
+        if(!start_block(&sai_b_handle_, config_.b_dir)
+           || !start_block(&sai_a_handle_, config_.a_dir))
+            return Result::ERR;
+    }
+    else if(a_slave)
+    {
+        if(!start_block(&sai_a_handle_, config_.a_dir)
+           || !start_block(&sai_b_handle_, config_.b_dir))
+            return Result::ERR;
     }
     else
     {
-        config_.b_dir == Config::Direction::RECEIVE
-            ? HAL_SAI_Receive_DMA(&sai_b_handle_, (uint8_t*)buffer_rx, double_buff_size_)
-            : HAL_SAI_Transmit_DMA(&sai_b_handle_, (uint8_t*)buffer_tx, double_buff_size_);
-        config_.a_dir == Config::Direction::RECEIVE
-            ? HAL_SAI_Receive_DMA(&sai_a_handle_, (uint8_t*)buffer_rx, double_buff_size_)
-            : HAL_SAI_Transmit_DMA(&sai_a_handle_, (uint8_t*)buffer_tx, double_buff_size_);
+        if(!start_block(&sai_b_handle_, config_.b_dir)
+           || !start_block(&sai_a_handle_, config_.a_dir))
+            return Result::ERR;
     }
 
     return Result::OK;
 }
 SaiHandle::Result SaiHandle::Impl::StopDmaTransfer()
 {
-    HAL_SAI_DMAStop(&sai_a_handle_);
-    HAL_SAI_DMAStop(&sai_b_handle_);
-    return Result::OK;
+    HAL_StatusTypeDef status_a = HAL_SAI_DMAStop(&sai_a_handle_);
+    HAL_StatusTypeDef status_b = HAL_SAI_DMAStop(&sai_b_handle_);
+    return (status_a == HAL_OK && status_b == HAL_OK) ? Result::OK
+                                                      : Result::ERR;
 }
 
 float SaiHandle::Impl::GetSampleRate()
@@ -384,7 +398,7 @@ float SaiHandle::Impl::GetSampleRate()
         case Config::SampleRate::SAI_32KHZ: return 32000.f;
         case Config::SampleRate::SAI_48KHZ: return 48000.f;
         case Config::SampleRate::SAI_96KHZ: return 96000.f;
-        // case Config::SampleRate::SAI_192KHZ: return 192000.f;
+        case Config::SampleRate::SAI_192KHZ: return 192000.f;
         default: return 48000.f;
     }
 }
@@ -403,14 +417,14 @@ void SaiHandle::Impl::InitPins()
     bool             is_master;
     GPIO_InitTypeDef GPIO_InitStruct;
     GPIO_TypeDef*    port;
-    dsy_gpio_pin*    cfg[] = {&config_.pin_config.fs,
-                           &config_.pin_config.mclk,
-                           &config_.pin_config.sck,
-                           &config_.pin_config.sa,
-                           &config_.pin_config.sb};
+    Pin              cfg[] = {config_.pin_config.fs,
+                 config_.pin_config.mclk,
+                 config_.pin_config.sck,
+                 config_.pin_config.sa,
+                 config_.pin_config.sb};
     // Special Case checks
-    dsy_gpio_pin sck_af_pin = {DSY_GPIOA, 2};
-    is_master               = (config_.a_sync == Config::Sync::MASTER
+    Pin sck_af_pin = Pin(PORTA, 2);
+    is_master      = (config_.a_sync == Config::Sync::MASTER
                  || config_.b_sync == Config::Sync::MASTER);
     // Generics
     GPIO_InitStruct.Mode  = GPIO_MODE_AF_PP;
@@ -419,7 +433,7 @@ void SaiHandle::Impl::InitPins()
     for(size_t i = 0; i < 5; i++)
     {
         // Skip MCLK if not master.
-        if(dsy_pin_cmp(&config_.pin_config.mclk, cfg[i]) && !is_master)
+        if(config_.pin_config.mclk == cfg[i] && !is_master)
             continue;
 
         // Special case for SAI2-sck (should add a map for Alternate Functions at some point..)
@@ -429,15 +443,14 @@ void SaiHandle::Impl::InitPins()
                 GPIO_InitStruct.Alternate = GPIO_AF6_SAI1;
                 break;
             case Config::Peripheral::SAI_2:
-                GPIO_InitStruct.Alternate = dsy_pin_cmp(cfg[i], &sck_af_pin)
-                                                ? GPIO_AF8_SAI2
-                                                : GPIO_AF10_SAI2;
+                GPIO_InitStruct.Alternate
+                    = cfg[i] == sck_af_pin ? GPIO_AF8_SAI2 : GPIO_AF10_SAI2;
                 break;
             default: break;
         }
 
-        GPIO_InitStruct.Pin = dsy_hal_map_get_pin(cfg[i]);
-        port                = dsy_hal_map_get_port(cfg[i]);
+        GPIO_InitStruct.Pin = GetHALPin(cfg[i]);
+        port                = GetHALPort(cfg[i]);
         HAL_GPIO_Init(port, &GPIO_InitStruct);
     }
 }
@@ -451,21 +464,21 @@ void SaiHandle::Impl::DeInitPins()
                  || config_.b_sync == Config::Sync::MASTER);
     if(is_master)
     {
-        port = dsy_hal_map_get_port(&config_.pin_config.mclk);
-        pin  = dsy_hal_map_get_pin(&config_.pin_config.mclk);
+        port = GetHALPort(config_.pin_config.mclk);
+        pin  = GetHALPin(config_.pin_config.mclk);
         HAL_GPIO_DeInit(port, pin);
     }
-    port = dsy_hal_map_get_port(&config_.pin_config.fs);
-    pin  = dsy_hal_map_get_pin(&config_.pin_config.fs);
+    port = GetHALPort(config_.pin_config.fs);
+    pin  = GetHALPin(config_.pin_config.fs);
     HAL_GPIO_DeInit(port, pin);
-    port = dsy_hal_map_get_port(&config_.pin_config.sck);
-    pin  = dsy_hal_map_get_pin(&config_.pin_config.sck);
+    port = GetHALPort(config_.pin_config.sck);
+    pin  = GetHALPin(config_.pin_config.sck);
     HAL_GPIO_DeInit(port, pin);
-    port = dsy_hal_map_get_port(&config_.pin_config.sa);
-    pin  = dsy_hal_map_get_pin(&config_.pin_config.sa);
+    port = GetHALPort(config_.pin_config.sa);
+    pin  = GetHALPin(config_.pin_config.sa);
     HAL_GPIO_DeInit(port, pin);
-    port = dsy_hal_map_get_port(&config_.pin_config.sb);
-    pin  = dsy_hal_map_get_pin(&config_.pin_config.sb);
+    port = GetHALPort(config_.pin_config.sb);
+    pin  = GetHALPin(config_.pin_config.sb);
     HAL_GPIO_DeInit(port, pin);
 }
 
@@ -741,6 +754,8 @@ SaiHandle::Result SaiHandle::Init(const Config& config)
 }
 SaiHandle::Result SaiHandle::DeInit()
 {
+    if(!IsInitialized())
+        return Result::ERR;
     return pimpl_->DeInit();
 }
 const SaiHandle::Config& SaiHandle::GetConfig() const

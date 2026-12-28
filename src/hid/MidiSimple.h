@@ -32,8 +32,8 @@ struct MidiSimple {
             LPUART_1,
         } periph;
 
-        dsy_gpio_pin tx;
-        dsy_gpio_pin rx;
+        Pin tx;
+        Pin rx;
     };
 
     enum class InitResult {

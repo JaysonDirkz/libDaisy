@@ -7,10 +7,11 @@
 namespace daisy {
 
 struct CodecDxcMother {
+    // 7-bit I2C addresses: since v8 WriteDataAtAddress/ReadDataAtAddress shift them left themselves
     enum Device {
-        ADAU1979_1  = 0b00100011,//ADC chan 1 to 4
-        ADAU1979_2  = 0b01100011,//ADC chan 5 to 8
-        AK4438      = 0b00100001,//DAC chan 1 to 8
+        ADAU1979_1  = 0x11,//ADC chan 1 to 4
+        ADAU1979_2  = 0x31,//ADC chan 5 to 8
+        AK4438      = 0x10,//DAC chan 1 to 8
     };
 
     enum ADAU1979_register {
@@ -195,9 +196,8 @@ struct CodecDxcMother {
     // The I2C pull-ups are on the codec boards, at their own 3V3: both lines high means that supply is on. Only reliable while the SAI
     // pins are released, because those feed the codec supply through the protection diodes of the codecs (measured: 2.16 V).
     static bool LinesHigh() {
-        const dsy_gpio_pin scl = seed::D11, sda = seed::D12;
-        return HAL_GPIO_ReadPin(dsy_hal_map_get_port(&scl), dsy_hal_map_get_pin(&scl)) == GPIO_PIN_SET
-            && HAL_GPIO_ReadPin(dsy_hal_map_get_port(&sda), dsy_hal_map_get_pin(&sda)) == GPIO_PIN_SET;
+        return HAL_GPIO_ReadPin(GetHALPort(seed::D11), GetHALPin(seed::D11)) == GPIO_PIN_SET
+            && HAL_GPIO_ReadPin(GetHALPort(seed::D12), GetHALPin(seed::D12)) == GPIO_PIN_SET;
     }
 
     // Starts the bus again as well: lines that rose while the supply came up can leave the peripheral waiting forever
@@ -379,18 +379,17 @@ struct DaisyDxcMother {
 
     // SAI2 pins: connected as sai.cpp does it, or released (analog, no pull-up)
     static void ConnectPins(bool on) {
-        const dsy_gpio_pin pins[] = {seed::D24, seed::D25, seed::D26, seed::D27, seed::D28};
-        const dsy_gpio_pin sck    = seed::D28;
-        for ( const dsy_gpio_pin & p : pins ) {
-            GPIO_TypeDef* port = dsy_hal_map_get_port(&p);
-            const uint16_t pin = dsy_hal_map_get_pin(&p);
+        const Pin pins[] = {seed::D24, seed::D25, seed::D26, seed::D27, seed::D28};
+        for ( const Pin & p : pins ) {
+            GPIO_TypeDef* port = GetHALPort(p);
+            const uint16_t pin = GetHALPin(p);
             if ( !on ) { HAL_GPIO_DeInit(port, pin); continue; }
             GPIO_InitTypeDef init = {};
             init.Pin       = pin;
             init.Mode      = GPIO_MODE_AF_PP;
             init.Pull      = GPIO_PULLUP;
             init.Speed     = GPIO_SPEED_FREQ_MEDIUM;
-            init.Alternate = p.port == sck.port && p.pin == sck.pin ? GPIO_AF8_SAI2 : GPIO_AF10_SAI2;
+            init.Alternate = p == seed::D28 ? GPIO_AF8_SAI2 : GPIO_AF10_SAI2;
             HAL_GPIO_Init(port, &init);
         }
     }

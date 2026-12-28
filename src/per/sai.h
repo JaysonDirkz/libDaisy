@@ -2,28 +2,25 @@
 #ifndef DSY_SAI_H
 #define DSY_SAI_H
 
-#include "daisy_core.h"
-extern "C"
-{
 #include "util/hal_map.h"
-}
+#include "daisy_core.h"
 
 namespace daisy
 {
-/** 
+/**
  * Support for I2S Audio Protocol with different bit-depth, samplerate options
- * Allows for master or slave, as well as freedom of selecting direction, 
+ * Allows for master or slave, as well as freedom of selecting direction,
  * and other behavior for each peripheral, and block.
- * 
+ *
  * DMA Transfer commands must use buffers located within non-cached memory or use cache maintenance
  * To declare an unitialized global element in the DMA memory section:
  *    int32_t DSY_DMA_BUFFER_SECTOR my_buffer[96];
  *
- * Callback functions will be called once per half of the buffer. In the above example, 
+ * Callback functions will be called once per half of the buffer. In the above example,
  * the callback function would be called once for every 48 samples.
- * 
+ *
  * Use SAI Handle like this:
- * 
+ *
  *  SaiHandle::Config sai_config;
  *  sai_config.periph          = SaiHandle::Config::Peripheral::SAI_1;
  *  sai_config.sr              = SaiHandle::Config::SampleRate::SAI_48KHZ;
@@ -65,7 +62,7 @@ class SaiHandle
             SAI_32KHZ,
             SAI_48KHZ,
             SAI_96KHZ,
-            // SAI_192KHZ,
+            SAI_192KHZ,
         };
 
         /** Bit Depth that the hardware expects to be transferred to/from the device. */
@@ -78,7 +75,7 @@ class SaiHandle
             SIZE,
         };
 
-        /** Specifies whether a particular block is the master or the slave 
+        /** Specifies whether a particular block is the master or the slave
          ** If both are set to slave, no MCLK signal will be used, and it is
          ** expected that the codec will have its own xtal.
          */
@@ -147,7 +144,7 @@ class SaiHandle
         Peripheral periph;
         struct
         {
-            dsy_gpio_pin mclk, fs, sck, sa, sb;
+            Pin mclk, fs, sck, sa, sb;
         } pin_config;
         SampleRate          sr;
         BitDepth            bit_depth;
@@ -198,17 +195,17 @@ class SaiHandle
 
     size_t GetBuffsize() const;
 
-    /** Callback Function to be called when DMA transfer is complete and half complete. 
+    /** Callback Function to be called when DMA transfer is complete and half complete.
      ** This callback is prepared however the data is transmitted/received from the device.
      ** For example, using an AK4556 the data will be interleaved 24bit MSB Justified
-     ** 
+     **
      ** The hid/audio class will be allow for type conversions, de-interleaving, etc.
      */
     typedef void (*CallbackFunctionPtr)(int32_t* in, int32_t* out, size_t size);
 
-    /** Starts Rx and Tx in Circular Buffer Mode 
-     ** The callback will be called when half of the buffer is ready, 
-     ** and will one block of samples per callback.
+    /** Starts Rx and Tx in Circular Buffer Mode
+     ** The callback will be called when half of the buffer is ready,
+     ** and will handle one block of samples per callback.
      */
     Result StartDma(int32_t*            buffer_rx,
                     int32_t*            buffer_tx,
@@ -221,12 +218,12 @@ class SaiHandle
     /** Returns the samplerate based on the current configuration */
     float GetSampleRate();
 
-    /** Returns the number of samples per audio block 
+    /** Returns the number of samples per audio block
      ** Calculated as Buffer Size / 2 / number of channels */
     size_t GetBlockSize();
 
-    /** Returns the Block Rate of the current stream based on the size 
-     ** of the buffer passed in, and the current samplerate. 
+    /** Returns the Block Rate of the current stream based on the size
+     ** of the buffer passed in, and the current samplerate.
      */
     float GetBlockRate();
 
