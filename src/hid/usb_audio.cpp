@@ -600,7 +600,13 @@ uint8_t ClassSOF(USBD_HandleTypeDef *pdev)
 }
 
 uint8_t ClassIsoInIncomplete(USBD_HandleTypeDef *, uint8_t) { return USBD_OK; }
-uint8_t ClassIsoOutIncomplete(USBD_HandleTypeDef *, uint8_t) { return USBD_OK; }
+// The HAL since v9 disables the endpoint when the host skips a packet: arm it again, or playback stays silent.
+uint8_t ClassIsoOutIncomplete(USBD_HandleTypeDef *pdev, uint8_t epnum)
+{
+    if(epnum == kEpOut && alt_out)
+        USBD_LL_PrepareReceive(pdev, kEpOut, out_pkt, OutPacket());
+    return USBD_OK;
+}
 
 uint8_t *GetCfgDesc(uint16_t *len)
 {
