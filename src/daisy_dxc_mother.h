@@ -81,11 +81,6 @@ struct CodecDxcMother {
     // single-ended drive already tops out at -6.16 dBFS.
     static constexpr uint8_t POSTADC_GAIN = 0x99;
 
-    // The AK4438 output stage reads ~2.5 dB low compared with the Seed codec
-    // outputs and the AK4438 cannot boost (ATT max = 0 dB). Multiply
-    // out[2..9] by this in the audio callback to match out[0..1].
-    static constexpr float DAC_MAKEUP_GAIN = 1.33f;
-
     inline static DeviceRegister adc_register_data[] = {
     //  {device adress,   register adress,    register data},
 
@@ -256,6 +251,12 @@ struct CodecDxcMother {
 // hangs when the supply comes up, until the supply has been off again. So the pins are only connected, and SAI2 only runs, while the
 // codecs have power. The audio callback always runs, on SAI1. Call PollCodecs() from the main loop to follow the supply.
 struct DaisyDxcMother {
+    // Channels in the audio callback, the same number in and out: first the Seed codec (SAI1), then the codec boards (SAI2)
+    static constexpr SaiHandle::Config::ChannelAmount DXC_CHANNEL_AMOUNT = SaiHandle::Config::ChannelAmount::CH_AMT_8;
+    static constexpr size_t SEED_CHANNELS = 2;
+    static constexpr size_t DXC_CHANNELS  = (size_t)DXC_CHANNEL_AMOUNT;
+    static constexpr size_t CHANNELS      = SEED_CHANNELS + DXC_CHANNELS;
+
     DaisySeed seed;
     CodecDxcMother codec;
     bool codecs_on = false;             // connected and configured
@@ -275,7 +276,7 @@ struct DaisyDxcMother {
         sai_2_config.periph          = SaiHandle::Config::Peripheral::SAI_2;
         sai_2_config.sr              = SaiHandle::Config::SampleRate::SAI_48KHZ;
         sai_2_config.bit_depth       = SaiHandle::Config::BitDepth::SAI_32BIT;
-        sai_2_config.channel_amount  = SaiHandle::Config::ChannelAmount::CH_AMT_8;
+        sai_2_config.channel_amount  = DXC_CHANNEL_AMOUNT;
 
         sai_2_config.a_dir           = SaiHandle::Config::Direction::RECEIVE;
         sai_2_config.b_dir           = SaiHandle::Config::Direction::TRANSMIT;

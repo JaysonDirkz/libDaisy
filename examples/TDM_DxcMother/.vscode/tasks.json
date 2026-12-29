@@ -68,6 +68,15 @@
       "type": "shell"
     },
     {
+      "command": "make program-boot",
+      "label": "program-boot",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [],
+      "type": "shell"
+    },
+    {
       "command": "make program-dfu",
       "label": "program-dfu",
       "problemMatcher": [],

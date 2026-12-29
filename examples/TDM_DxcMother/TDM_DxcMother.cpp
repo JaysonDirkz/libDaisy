@@ -14,6 +14,10 @@
 //
 // StartAudio() configures the codecs over I2C *after* the SAI clocks run:
 // the ADAU1979 PLL locks to the SAI clocks.
+//
+// The codec boards may be powered up or down at any time: PollCodecs() in the
+// main loop follows their supply. The LED blinks slowly while the codecs are
+// connected, fast while none of them answers.
 #include "daisy_dxc_mother.h"
 
 using namespace daisy;
@@ -24,16 +28,11 @@ void AudioCallback(AudioHandle::InputBuffer  in,
                    AudioHandle::OutputBuffer out,
                    size_t                    size)
 {
-    // Seed codec: straight through
-    for(size_t ch = 0; ch < 2; ch++)
+    // Seed codec and DXC Mother: straight through.
+    // Every output must be written: the buffers are not cleared beforehand.
+    for(size_t ch = 0; ch < hw.CHANNELS; ch++)
         for(size_t i = 0; i < size; i++)
             out[ch][i] = in[ch][i];
-
-    // DXC Mother: make up the AK4438 output stage level (see
-    // CodecDxcMother::DAC_MAKEUP_GAIN) so all 10 channels have the same scale
-    for(size_t ch = 2; ch < 10; ch++)
-        for(size_t i = 0; i < size; i++)
-            out[ch][i] = in[ch][i] * CodecDxcMother::DAC_MAKEUP_GAIN;
 }
 
 int main(void)
@@ -43,10 +42,21 @@ int main(void)
     hw.SetAudioSampleRate(SaiHandle::Config::SampleRate::SAI_48KHZ);
     hw.StartAudio(AudioCallback); // starts audio, then writes the codec registers
 
-    bool led = false;
+    bool     led      = false;
+    uint32_t led_time = System::GetNow();
     while(1)
     {
-        hw.seed.SetLed(led = !led);
-        System::Delay(500);
+        const uint32_t now = System::GetNow();
+
+        // Follow the supply of the codec boards: connects and configures the
+        // codecs when it comes up, releases the SAI2 pins when it is gone
+        hw.PollCodecs(now);
+
+        // LED: slow blink = codecs connected, fast blink = no codec answers
+        if(now - led_time >= (hw.codecs_on ? 500u : 100u))
+        {
+            led_time = now;
+            hw.seed.SetLed(led = !led);
+        }
     }
 }
