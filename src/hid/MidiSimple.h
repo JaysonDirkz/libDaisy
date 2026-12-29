@@ -216,8 +216,9 @@ struct MidiSimple {
             return TxResult::DATA_HIGHER_THAN_127;
         
         uint8_t status = (uint8_t)type | channel;
-        const size_t length = 3;
-        uint8_t message[length] = {status, data_1, data_2};
+        // Program change en channel aftertouch hebben maar een databyte (data_2 telt dan niet mee).
+        const size_t length = 1 + amount_of_databytes(type);
+        uint8_t message[3] = {status, data_1, data_2};
         return send(message, length);
     }
 
@@ -283,6 +284,12 @@ struct MidiSimple {
             bool got_sys_ex_end = byte_in == (uint8_t)Type::SysExEnd;
             if (got_statusbyte && ! got_sys_ex_end)
                 write_counter = 0;
+
+            // F7 hoort alleen bij een lopende sysex. Los: negeren, en running status vervalt.
+            if (got_sys_ex_end && (write_counter == 0 || received.data[0] != (uint8_t)Type::SysExStart)) {
+                write_counter = 0;
+                continue;
+            }
 
             // write_counter 0 = geen geldige status (begin, na sysex/systeembericht, na een te lang bericht):
             // losse databytes negeren in plaats van ze als statusbyte in data[0] te zetten.
