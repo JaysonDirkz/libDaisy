@@ -162,55 +162,106 @@ struct CodecDxcMother {
         }
     }
 
-    // Before the clocks start or change: the DAC registers, with the DAC held in reset
-    void Init_1(bool bus = true) {
-        if ( bus ) i2c_bus_init();
-        i2c_transmit(dac_register_data, sizeof(dac_register_data) / sizeof(dac_register_data[0]));
-        System::Delay(10);
+    // ---- the bus ----
+    // The pull-ups are on the codec boards, at their own 3V3: SCL high means that supply is on. Only reliable while the SAI pins are
+    // released, because those feed the codec supply through the protection diodes of the codecs (measured: 2.16 V).
+    static bool SclHigh() { return HAL_GPIO_ReadPin(GetHALPort(seed::D11), GetHALPin(seed::D11)) == GPIO_PIN_SET; }
+    static bool SdaHigh() { return HAL_GPIO_ReadPin(GetHALPort(seed::D12), GetHALPin(seed::D12)) == GPIO_PIN_SET; }
+    static bool LinesHigh() { return SclHigh() && SdaHigh(); }
+
+    enum class Lines { kBus, kFree, kLow };
+    // kBus: the I2C peripheral has the lines. kFree: nobody here drives them. kLow: both held low, which drains what is left on the
+    // supply of the codecs through their pull-ups (2k).
+    static void SetLines(Lines to) {
+        for ( const Pin & p : {seed::D11, seed::D12} ) {
+            if ( to == Lines::kLow ) HAL_GPIO_WritePin(GetHALPort(p), GetHALPin(p), GPIO_PIN_RESET);
+            GPIO_InitTypeDef init = {};
+            init.Pin       = GetHALPin(p);
+            init.Mode      = to == Lines::kBus ? GPIO_MODE_AF_OD : to == Lines::kLow ? GPIO_MODE_OUTPUT_OD : GPIO_MODE_INPUT;
+            init.Pull      = GPIO_NOPULL;
+            init.Speed     = GPIO_SPEED_FREQ_LOW;
+            init.Alternate = GPIO_AF4_I2C1;
+            HAL_GPIO_Init(GetHALPort(p), &init);
+        }
     }
 
-    void Init_2() {
-        // Wacht op PLL stabilisatie van de ADAU1979 ADC. Max 10 ms. 20 ms voor de zekerheid.
-        System::Delay(20);
-
-        // Init adc through I2C.
-        i2c_transmit(adc_register_data, sizeof(adc_register_data) / sizeof(adc_register_data[0]));
-        // Reset dac, prevents digital startup noise
-        DeviceRegister ak4438_reset = {Device::AK4438, AK4438_register::CONTROL_1, (uint8_t)(dac_control_1 | 1)};
-        i2c_transmit(&ak4438_reset, 1);
-
-        // System::Delay(100);
-        // ak4438_reset = {Device::AK4438, AK4438_register::CONTROL_1, 0b10001100};
-        // i2c_transmit(&ak4438_reset, 1);
-
-        // System::Delay(100);
-        // ak4438_reset = {Device::AK4438, AK4438_register::CONTROL_1, 0b10001101};
-        // i2c_transmit(&ak4438_reset, 1);
+    // Starts the bus again: lines that rose while the supply came up, or a transfer that broke off, can leave the peripheral waiting
+    // forever, or holding SCL low itself.
+    void BusInit() {
+        SetLines(Lines::kFree);
+        i2c_bus_init();
+        SetLines(Lines::kBus);
     }
 
-    // The I2C pull-ups are on the codec boards, at their own 3V3: both lines high means that supply is on. Only reliable while the SAI
-    // pins are released, because those feed the codec supply through the protection diodes of the codecs (measured: 2.16 V).
-    static bool LinesHigh() {
-        return HAL_GPIO_ReadPin(GetHALPort(seed::D11), GetHALPin(seed::D11)) == GPIO_PIN_SET
-            && HAL_GPIO_ReadPin(GetHALPort(seed::D12), GetHALPin(seed::D12)) == GPIO_PIN_SET;
+    // A codec that was cut off halfway a byte holds SDA low until it has seen the rest of its clocks. Takes ~0.1 ms. True: both lines are high.
+    bool BusClear() {
+        SetLines(Lines::kFree);
+        auto line = [](const Pin & p, bool high) {              // open drain
+            HAL_GPIO_WritePin(GetHALPort(p), GetHALPin(p), high ? GPIO_PIN_SET : GPIO_PIN_RESET);
+            System::DelayUs(5);
+        };
+        for ( const Pin & p : {seed::D11, seed::D12} ) {
+            HAL_GPIO_WritePin(GetHALPort(p), GetHALPin(p), GPIO_PIN_SET);
+            GPIO_InitTypeDef init = {};
+            init.Pin  = GetHALPin(p);
+            init.Mode = GPIO_MODE_OUTPUT_OD;
+            init.Pull = GPIO_NOPULL;
+            HAL_GPIO_Init(GetHALPort(p), &init);
+        }
+        for ( int k = 0; k < 9 && !SdaHigh(); k++ ) { line(seed::D11, false); line(seed::D11, true); }
+        line(seed::D11, false); line(seed::D12, false); line(seed::D11, true); line(seed::D12, true);     // stop
+        BusInit();
+        return LinesHigh();
     }
 
-    // Starts the bus again as well: lines that rose while the supply came up can leave the peripheral waiting forever
-    void BusInit() { i2c_bus_init(); }
-
+    // ---- the codecs: 0 = AK4438, 1 and 2 = ADAU1979 ----
     static constexpr int kDevices = 3;
-    // Does this codec answer? With `configured`: and does it still hold what we wrote (not so after a power dip)?
-    bool Answers(int k, bool configured = false) {
-        static const uint8_t address[kDevices] = {Device::AK4438, Device::ADAU1979_1, Device::ADAU1979_2};
-        const uint8_t reg = k == 0 ? (uint8_t)AK4438_register::CONTROL_1 : (uint8_t)ADAU1979_register::SAI_CTRL0;
-        uint8_t is = 0;
-        if ( !LinesHigh() || i2c_handle.ReadDataAtAddress(address[k], reg, 1, &is, 1, 250) != I2CHandle::Result::OK ) return false;
-        if ( !configured ) return true;
-        if ( k == 0 ) return is == (uint8_t)(dac_control_1 | 1);
-        for ( const DeviceRegister & r : adc_register_data )
-            if ( r.deviceAddress == address[k] && r.registerAddress == reg ) return is == r.registerData;
+    static constexpr uint8_t kAll = (1 << kDevices) - 1;
+
+    bool Answers(int k) {
+        uint8_t is;
+        return read(address[k], k == 0 ? (uint8_t)AK4438_register::CONTROL_1 : (uint8_t)ADAU1979_register::SAI_CTRL0, is);
+    }
+
+    // All registers, each read back. The AK4438 stays in reset until Run(). The ADAU1979 must have its clocks and a locked PLL: see
+    // PowerAdc() and Locked(). Takes ~5 ms.
+    bool Configure(int k) {
+        if ( k == 0 ) {
+            for ( const DeviceRegister & r : dac_register_data ) if ( !write(r) ) return false;
+            return true;
+        }
+        for ( const DeviceRegister & r : adc_register_data ) if ( r.deviceAddress == address[k] && !write(r) ) return false;
         return true;
     }
+    // Power and PLL of an ADAU1979; it locks within 10 ms when MCLK runs
+    bool PowerAdc(int k) {
+        for ( const DeviceRegister & r : adc_register_data )
+            if ( r.deviceAddress == address[k] && r.registerAddress <= ADAU1979_register::PLL_CONTROL && !write(r) ) return false;
+        return true;
+    }
+    bool Locked(int k) {
+        uint8_t is;
+        return read(address[k], ADAU1979_register::PLL_CONTROL, is) && (is & 0x80);
+    }
+    // The AK4438 out of reset, with its clocks running: prevents digital startup noise
+    bool Run() { return write(dac_running()); }
+
+    // Reads one register of codec k, another one each time: does it still hold what we wrote (not so after a power dip)?
+    bool Check(int k) {
+        const int n = k == 0 ? kDac : kAdc;
+        int & at = at_[k];
+        at = (at + 1) % n;
+        for ( int t = 0; t < n && k != 0 && adc_register_data[at].deviceAddress != address[k]; t++ ) at = (at + 1) % n;
+        const DeviceRegister r = k != 0 ? adc_register_data[at] : at == 0 ? dac_running() : dac_register_data[at];
+        for ( int t = 0; t < 3; t++ ) {
+            if ( t ) BusInit();
+            if ( holds(r) ) return true;
+        }
+        return false;
+    }
+
+    // The last register that was not as it should be, for a debugger
+    struct Error { uint8_t device, reg, want, is; bool answered; } error = {};
 
     private:
     I2CHandle i2c_handle;
@@ -231,25 +282,41 @@ struct CodecDxcMother {
         // Ready
     }
 
-    void i2c_transmit(DeviceRegister* device_registers, size_t register_amount) {
-        for ( size_t r = 0; r < register_amount; ++r )  {
-            DeviceRegister reg = device_registers[r];
+    static constexpr uint32_t kTimeout = 10;                    // ms; a transfer takes ~0.1 ms
+    static constexpr int kDac = sizeof(dac_register_data) / sizeof(dac_register_data[0]);
+    static constexpr int kAdc = sizeof(adc_register_data) / sizeof(adc_register_data[0]);
+    inline static const uint8_t address[kDevices] = {Device::AK4438, Device::ADAU1979_1, Device::ADAU1979_2};
+    int at_[kDevices] = {};
 
-            i2c_handle.WriteDataAtAddress(
-                reg.deviceAddress,
-                reg.registerAddress,
-                1,
-                & reg.registerData,
-                1,
-                250
-            );
+    DeviceRegister dac_running() const { return {Device::AK4438, AK4438_register::CONTROL_1, (uint8_t)(dac_control_1 | 1)}; }
+
+    // Never with a line low: the HAL would wait 25 ms for it
+    bool read(uint8_t device, uint8_t reg, uint8_t & is) {
+        return LinesHigh() && i2c_handle.ReadDataAtAddress(device, reg, 1, &is, 1, kTimeout) == I2CHandle::Result::OK;
+    }
+    bool holds(const DeviceRegister & r) {
+        uint8_t is = 0;
+        const bool answered = read(r.deviceAddress, r.registerAddress, is);
+        // bit 7 of PLL_CONTROL is the lock
+        const uint8_t mask = r.deviceAddress != Device::AK4438 && r.registerAddress == ADAU1979_register::PLL_CONTROL ? 0x7F : 0xFF;
+        if ( answered && (is & mask) == r.registerData ) return true;
+        error = {r.deviceAddress, r.registerAddress, r.registerData, is, answered};
+        return false;
+    }
+    bool write(DeviceRegister r) {
+        for ( int t = 0; t < 3; t++ ) {
+            if ( t ) BusInit();
+            if ( LinesHigh() && i2c_handle.WriteDataAtAddress(r.deviceAddress, r.registerAddress, 1, &r.registerData, 1, kTimeout) == I2CHandle::Result::OK
+                 && holds(r) ) return true;
         }
+        return false;
     }
 };
 
 // The codec boards have their own supply. While that is off, the SAI pins must not drive them: that half powers the AK4438, which then
 // hangs when the supply comes up, until the supply has been off again. So the pins are only connected, and SAI2 only runs, while the
-// codecs have power. The audio callback always runs, on SAI1. Call PollCodecs() from the main loop to follow the supply.
+// codecs have power. The audio callback always runs, on SAI1. PollCodecs() in the main loop does all of this, also the first time: without
+// it the codecs stay silent.
 struct DaisyDxcMother {
     // Channels in the audio callback, the same number in and out: first the Seed codec (SAI1), then the codec boards (SAI2)
     static constexpr SaiHandle::Config::ChannelAmount DXC_CHANNEL_AMOUNT = SaiHandle::Config::ChannelAmount::CH_AMT_8;
@@ -259,14 +326,20 @@ struct DaisyDxcMother {
 
     DaisySeed seed;
     CodecDxcMother codec;
-    bool codecs_on = false;             // connected and configured
+    bool codecs_on = false;             // connected: SAI2 runs
+
+    // What the codecs are doing, for a debugger. Bit k is codec k (0 = AK4438, 1 and 2 = ADAU1979).
+    struct Status {
+        uint8_t  answered = 0;          // answered when we connected
+        uint8_t  good     = 0;          // configured, every register read back
+        uint16_t losses   = 0;          // times the pins were released again
+        uint16_t cleared  = 0;          // times a line was stuck
+    } status;
 
     // boost: de processor op 480 MHz in plaats van 400 MHz (zie DaisySeed::Init)
     void Init(bool boost = false) {
 	    seed.Init(boost); //this inits seed
         codec.BusInit();
-        codecs_on = CodecsPowered();
-        if ( codecs_on ) codec.Init_1(false);
 
         /**
          * Config External Codec.
@@ -291,8 +364,8 @@ struct DaisyDxcMother {
         sai_2_config.pin_config.sb   = seed::D25;
 
         seed.InitExternal(sai_2_config); // this inits the external audio interface
-        ConnectPins(codecs_on);
-        seed.EnableExternalAudio(codecs_on);
+        ConnectPins(false);
+        seed.EnableExternalAudio(false);
 
         seed.SetAudioBlockSize(48); // number of samples handled per callback
         seed.SetAudioSampleRate(sai_2_config.sr);
@@ -309,32 +382,23 @@ struct DaisyDxcMother {
     void StartAudio(AudioHandle::AudioCallback cb) {
         cb_ = cb;
         seed.StartAudio(cb);
-        if ( codecs_on ) FinishCodecs();
+        if ( codecs_on ) Lock(System::GetNow());
     }
 
-    // From the main loop, after StartAudio(). Connects the codecs when their supply comes up, releases the pins when it is gone.
-    // Takes ~40 ms when connecting, otherwise at most one short I2C read. True: the audio was stopped and started again (well under 1 ms).
+    // From the main loop, after StartAudio(). Takes at most one register read (~0.1 ms) each 10 ms, and ~5 ms per codec while connecting.
+    // True: the audio was stopped and started again (well under 1 ms).
     bool PollCodecs(uint32_t now) {
-        if ( codecs_on ) {
-            if ( now - since_ < 300 ) return false;
-            since_ = now;
-            next_ = (next_ + 1) % CodecDxcMother::kDevices;
-            if ( !(present_ & (1 << next_)) ) return false;           // was already silent, or not as written, when we connected
-            if ( codec.Answers(next_, true) ) { missed_[next_] = 0; return false; }
-            if ( ++missed_[next_] < 2 ) return false;
-            SwitchCodecs(false);
-            wait_ = 1000;                                       // let the codec supply drain
-            return true;
+        switch ( state_ ) {
+            case State::kDrain:
+                if ( now - since_ < drain_ ) return false;
+                CodecDxcMother::SetLines(CodecDxcMother::Lines::kFree);
+                state_ = State::kWait;
+                since_ = now;
+                return false;
+            case State::kWait: return Wait(now);
+            case State::kLock: return Finish(now);
+            default:           return Watch(now);
         }
-        if ( !CodecDxcMother::LinesHigh() ) { since_ = now; wait_ = 100; return false; }
-        if ( now - since_ < wait_ ) return false;
-        since_ = now; wait_ = 1000;
-        codec.BusInit();
-        if ( !CodecsPowered() ) return false;
-        codec.Init_1(false);
-        SwitchCodecs(true);
-        FinishCodecs();
-        return true;
     }
 
     // Another sample rate and block size while running. Stops the audio; call StartAudio() afterwards.
@@ -343,17 +407,21 @@ struct DaisyDxcMother {
         if ( !CodecDxcMother::Supports(sr) || blocksize < 1 || blocksize > 128 ) return false;
         seed.StopAudio();
         codec.SetSampleRate(sr);
-        if ( codecs_on ) codec.Init_1(false);
+        if ( codecs_on ) ConfigureDac();
         seed.SetAudioSampleRate(sr);
         seed.SetAudioBlockSize(blocksize);
         return true;
     }
 
     private:
-    uint32_t since_ = 0, wait_ = 100;
-    int      next_ = 0;
+    static constexpr int kDevices = CodecDxcMother::kDevices;
+    // kDrain: pins released, I2C lines held low. kWait: until the supply is there and all codecs answer. kLock: clocks run, the PLLs of
+    // the ADCs lock. kRun: watching.
+    enum class State : uint8_t { kDrain, kWait, kLock, kRun } state_ = State::kWait;
+    uint32_t since_ = 0, tick_ = 0, retry_ = 0, connected_ = 0, drain_ = 0;
+    uint8_t  next_ = 0, steady_ = 0, seen_ = 0, powered_ = 0, short_ = 0;
+    bool     dac_ready_ = false;
     AudioHandle::AudioCallback cb_ = nullptr;
-    uint8_t  present_ = 0, missed_[CodecDxcMother::kDevices] = {};
 
     // SAI2 can only stop while its pins are connected, so: stop, switch the pins, start
     void SwitchCodecs(bool on) {
@@ -364,19 +432,99 @@ struct DaisyDxcMother {
         if ( cb_ ) seed.StartAudio(cb_);
     }
 
-    bool CodecsPowered() {
-        for ( int k = 0; k < CodecDxcMother::kDevices; k++ ) if ( codec.Answers(k) ) return true;
+    // The supply is gone, or may be: release the pins at once. Longer each time if connecting does not last.
+    bool Release(uint32_t now) {
+        SwitchCodecs(false);
+        CodecDxcMother::SetLines(CodecDxcMother::Lines::kLow);
+        short_ = now - connected_ > 10000 ? 0 : short_ < 2 ? short_ + 1 : 2;
+        drain_ = 500u << short_;
+        status.good = status.answered = 0;
+        status.losses++;
+        state_ = State::kDrain;
+        since_ = now;
+        return true;
+    }
+
+    // Connect when all codecs answer, 5 times in a row. After 1.5 s with whoever does: one that is absent or hangs must not silence the rest.
+    bool Wait(uint32_t now) {
+        if ( !CodecDxcMother::SclHigh() ) {                     // no supply, or our own peripheral holds the line
+            CodecDxcMother::SetLines(CodecDxcMother::Lines::kFree);
+            since_ = now; steady_ = 0;
+            return false;
+        }
+        if ( now - since_ < 100 || now - tick_ < 10 ) return false;
+        tick_ = now;
+        if ( !CodecDxcMother::SdaHigh() ) { Clear(); steady_ = 0; return false; }
+        if ( !steady_ ) codec.BusInit();
+        uint8_t all = 0;
+        for ( int k = 0; k < kDevices; k++ ) all |= codec.Answers(k) << k;
+        steady_ = all && all == seen_ ? steady_ + 1 : 1;
+        seen_ = all;
+        if ( !all ) steady_ = 0;                                // restarts the bus
+        if ( steady_ < 5 || (all != CodecDxcMother::kAll && now - since_ < 1500) ) { if ( steady_ > 5 ) steady_ = 5; return false; }
+        steady_ = 0;
+        status.answered = all;
+        connected_ = now;
+        ConfigureDac();
+        SwitchCodecs(true);
+        Lock(now);
+        return true;
+    }
+
+    void ConfigureDac() { dac_ready_ = (status.answered & 1) && codec.Configure(0); }
+
+    void Lock(uint32_t now) {
+        state_ = State::kLock;
+        since_ = now;
+        status.good = powered_ = 0;
+        next_ = 0;
+        for ( int k = 1; k < kDevices; k++ ) if ( (status.answered >> k & 1) && codec.PowerAdc(k) ) powered_ |= 1 << k;
+    }
+
+    // One codec per call. A codec that fails here gets another chance in Watch().
+    bool Finish(uint32_t now) {
+        if ( now - since_ < 20 ) return false;
+        if ( now - since_ < 200 ) for ( int k = 1; k < kDevices; k++ ) if ( (powered_ >> k & 1) && !codec.Locked(k) ) return false;
+        if ( ++next_ < kDevices ) {
+            if ( (powered_ >> next_ & 1) && codec.Configure(next_) ) status.good |= 1 << next_;
+            return false;
+        }
+        if ( dac_ready_ && codec.Run() ) status.good |= 1;
+        next_ = 0;
+        if ( !status.good ) return Release(now);
+        state_ = State::kRun;
+        retry_ = tick_ = now;
         return false;
     }
 
-    void FinishCodecs() {
-        codec.Init_2();
-        present_ = 0;
-        for ( int k = 0; k < CodecDxcMother::kDevices; k++ ) {
-            missed_[k] = 0;
-            if ( codec.Answers(k, true) ) present_ |= 1 << k;
+    bool Watch(uint32_t now) {
+        // nobody uses the bus now, so a low line is a fault: our own peripheral, a codec halfway a byte, or the supply
+        if ( !CodecDxcMother::LinesHigh() ) {
+            codec.BusInit();
+            status.cleared++;
+            if ( !CodecDxcMother::LinesHigh() && !codec.BusClear() ) return Release(now);
+            for ( int k = 0; k < kDevices; k++ ) if ( (status.good >> k & 1) && !codec.Check(k) ) return Release(now);
         }
+        if ( now - tick_ < 10 ) return false;
+        tick_ = now;
+        do next_ = (next_ + 1) % kDevices; while ( !(status.good >> next_ & 1) );
+        if ( !codec.Check(next_) ) return Release(now);
+        if ( status.good == CodecDxcMother::kAll || now - retry_ < 500 ) return false;
+        retry_ = now;
+        for ( int k = 0; k < kDevices; k++ ) if ( !(status.good >> k & 1) ) Retry(k);
+        return false;
     }
+
+    // A codec that did not answer or did not take its registers. The others keep playing.
+    void Retry(int k) {
+        if ( !codec.Answers(k) ) { powered_ &= ~(1 << k); return; }
+        status.answered |= 1 << k;
+        if ( k == 0 ) { if ( codec.Configure(0) && codec.Run() ) status.good |= 1; return; }
+        if ( !(powered_ >> k & 1) ) { if ( codec.PowerAdc(k) ) powered_ |= 1 << k; return; }         // configured next time, once it is locked
+        if ( codec.Configure(k) ) status.good |= 1 << k;
+    }
+
+    void Clear() { codec.BusClear(); status.cleared++; }
 
     // SAI2 pins: connected as sai.cpp does it, or released (analog, no pull-up)
     static void ConnectPins(bool on) {
@@ -389,7 +537,9 @@ struct DaisyDxcMother {
             init.Pin       = pin;
             init.Mode      = GPIO_MODE_AF_PP;
             init.Pull      = GPIO_PULLUP;
-            init.Speed     = GPIO_SPEED_FREQ_MEDIUM;
+            // SCK with faster edges than MCLK. The ADCs drop a data bit a few ns before the falling edge of SCK on which it is read (also
+            // between two ones). At 96 kHz, with SCK on medium, 22 wrong samples in 14 s on 8 inputs; on high none.
+            init.Speed     = p == seed::D28 ? GPIO_SPEED_FREQ_HIGH : GPIO_SPEED_FREQ_MEDIUM;
             init.Alternate = p == seed::D28 ? GPIO_AF8_SAI2 : GPIO_AF10_SAI2;
             HAL_GPIO_Init(port, &init);
         }

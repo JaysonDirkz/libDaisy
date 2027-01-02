@@ -1,5 +1,6 @@
 #include "per/sai.h"
 #include "daisy_core.h"
+#include "sys/system.h"
 
 namespace daisy
 {
@@ -385,8 +386,24 @@ SaiHandle::Result SaiHandle::Impl::StopDmaTransfer()
 {
     HAL_StatusTypeDef status_a = HAL_SAI_DMAStop(&sai_a_handle_);
     HAL_StatusTypeDef status_b = HAL_SAI_DMAStop(&sai_b_handle_);
-    return (status_a == HAL_OK && status_b == HAL_OK) ? Result::OK
-                                                      : Result::ERR;
+
+    // Turning the SAI off leaves its clock dividers where they are: after the next start MCLK was inverted with respect to SCK (measured
+    // on SAI2 at 48 kHz: rising 20 ns after the falling edge of SCK, and 39 ns after a power-up). The ADCs of the DXC Mother move their
+    // data along with it, and then about one bit per second was read wrong. So reset the block, long enough for the (slower) kernel
+    // clock, and write its registers again.
+    if(config_.periph == Config::Peripheral::SAI_1)
+        __HAL_RCC_SAI1_FORCE_RESET();
+    else
+        __HAL_RCC_SAI2_FORCE_RESET();
+    System::DelayUs(20);
+    if(config_.periph == Config::Peripheral::SAI_1)
+        __HAL_RCC_SAI1_RELEASE_RESET();
+    else
+        __HAL_RCC_SAI2_RELEASE_RESET();
+    const bool again = HAL_SAI_Init(&sai_a_handle_) == HAL_OK && HAL_SAI_Init(&sai_b_handle_) == HAL_OK;   // the reset cleared the registers
+
+    return (status_a == HAL_OK && status_b == HAL_OK && again) ? Result::OK
+                                                               : Result::ERR;
 }
 
 float SaiHandle::Impl::GetSampleRate()
