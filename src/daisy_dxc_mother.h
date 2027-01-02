@@ -388,7 +388,9 @@ struct DaisyDxcMother {
             init.Pin       = pin;
             init.Mode      = GPIO_MODE_AF_PP;
             init.Pull      = GPIO_PULLUP;
-            init.Speed     = GPIO_SPEED_FREQ_MEDIUM;
+            // SCK with faster edges than MCLK. The ADCs drop a data bit a few ns before the falling edge of SCK on which it is read (also
+            // between two ones). At 96 kHz, with SCK on medium, 22 wrong samples in 14 s on 8 inputs; on high none.
+            init.Speed     = p == seed::D28 ? GPIO_SPEED_FREQ_HIGH : GPIO_SPEED_FREQ_MEDIUM;
             init.Alternate = p == seed::D28 ? GPIO_AF8_SAI2 : GPIO_AF10_SAI2;
             HAL_GPIO_Init(port, &init);
         }
