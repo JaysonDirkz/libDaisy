@@ -12,8 +12,7 @@
 //   in/out[0..1]  Seed onboard codec (SAI1)
 //   in/out[2..9]  DXC Mother: ADC 1..8 -> DAC 1..8
 //
-// StartAudio() configures the codecs over I2C *after* the SAI clocks run:
-// the ADAU1979 PLL locks to the SAI clocks.
+// PollCodecs() in the main loop connects and configures the codecs once they have power, and follows their supply.
 #include "daisy_dxc_mother.h"
 
 using namespace daisy;
@@ -41,12 +40,12 @@ int main(void)
     hw.Init(); // Seed, SAI2 (TDM) and the I2C bus
     hw.SetAudioBlockSize(48);
     hw.SetAudioSampleRate(SaiHandle::Config::SampleRate::SAI_48KHZ);
-    hw.StartAudio(AudioCallback); // starts audio, then writes the codec registers
+    hw.StartAudio(AudioCallback); // starts audio; PollCodecs() connects the codecs
 
-    bool led = false;
     while(1)
     {
-        hw.seed.SetLed(led = !led);
-        System::Delay(500);
+        const uint32_t now = System::GetNow();
+        hw.PollCodecs(now);
+        hw.seed.SetLed(now / 500 % 2);
     }
 }
