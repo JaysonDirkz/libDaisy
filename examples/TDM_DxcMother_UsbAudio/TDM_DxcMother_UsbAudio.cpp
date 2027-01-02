@@ -65,7 +65,7 @@ int main(void)
     config.product      = "DXC Mother USB Audio";
     usb_audio.Init(config); // before StartAudio(): sets the audio PLL
 
-    hw.StartAudio(AudioCallback); // starts audio, then writes the codec registers
+    hw.StartAudio(AudioCallback); // starts audio and connects the codecs
     usb_audio.Start();            // connect to the computer
 
     while(1)

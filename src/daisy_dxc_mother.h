@@ -315,8 +315,9 @@ struct CodecDxcMother {
 
 // The codec boards have their own supply. While that is off, the SAI pins must not drive them: that half powers the AK4438, which then
 // hangs when the supply comes up, until the supply has been off again. So the pins are only connected, and SAI2 only runs, while the
-// codecs have power. The audio callback always runs, on SAI1. PollCodecs() in the main loop does all of this, also the first time: without
-// it the codecs stay silent.
+// codecs have power. The audio callback always runs, on SAI1. StartAudio() connects and configures the codecs when they have power at that
+// moment; PollCodecs() in the main loop follows the supply afterwards. Without PollCodecs() a synth that comes on later, or goes off,
+// is not noticed (off: the pins stay connected, which can leave the AK4438 hanging).
 struct DaisyDxcMother {
     // Channels in the audio callback, the same number in and out: first the Seed codec (SAI1), then the codec boards (SAI2)
     static constexpr SaiHandle::Config::ChannelAmount DXC_CHANNEL_AMOUNT = SaiHandle::Config::ChannelAmount::CH_AMT_8;
@@ -379,10 +380,21 @@ struct DaisyDxcMother {
         seed.SetAudioSampleRate(sr);
     }
 
-    void StartAudio(AudioHandle::AudioCallback cb) {
+    // connect: also wait here until the codecs play, if they have power. Takes ~0.2 s, or ~1.5 s when a codec does not answer, never more
+    // than kStartTimeout; without power it returns at once. connect = false returns immediately and leaves it all to PollCodecs(), for a
+    // program that calls that anyway and must not wait (it then has to do so, or the codecs stay silent).
+    // Connecting restarts the audio, so set your own interrupt priorities after this call.
+    void StartAudio(AudioHandle::AudioCallback cb, bool connect = true) {
         cb_ = cb;
         seed.StartAudio(cb);
         if ( codecs_on ) Lock(System::GetNow());
+        if ( !connect ) return;
+        // the supply is there as long as SCL is high; kDrain follows a lost connection and is PollCodecs()' business
+        const uint32_t start = System::GetNow();
+        while ( state_ != State::kRun && state_ != State::kDrain && CodecDxcMother::SclHigh() && System::GetNow() - start < kStartTimeout ) {
+            PollCodecs(System::GetNow());
+            System::Delay(1);
+        }
     }
 
     // From the main loop, after StartAudio(). Takes at most one register read (~0.1 ms) each 10 ms, and ~5 ms per codec while connecting.
@@ -415,6 +427,7 @@ struct DaisyDxcMother {
 
     private:
     static constexpr int kDevices = CodecDxcMother::kDevices;
+    static constexpr uint32_t kStartTimeout = 2000;     // ms; Wait() takes whoever answers after 1.5 s, the PLLs at most 0.2 s more
     // kDrain: pins released, I2C lines held low. kWait: until the supply is there and all codecs answer. kLock: clocks run, the PLLs of
     // the ADCs lock. kRun: watching.
     enum class State : uint8_t { kDrain, kWait, kLock, kRun } state_ = State::kWait;

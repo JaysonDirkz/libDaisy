@@ -131,7 +131,7 @@ int main(void)
     config.rx     = seed::D5;
     midi.Init(config, MidiReceive);
 
-    hw.StartAudio(AudioCallback); // starts audio, then writes the codec registers
+    hw.StartAudio(AudioCallback); // starts audio and connects the codecs
 
     while(1)
     {
